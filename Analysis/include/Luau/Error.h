@@ -5,6 +5,7 @@
 #include "Luau/Location.h"
 #include "Luau/NotNull.h"
 #include "Luau/Type.h"
+#include "Luau/TypeFunctionError.h"
 #include "Luau/TypeIds.h"
 #include "Luau/Variant.h"
 
@@ -85,6 +86,15 @@ struct CannotExtendTable
     Name prop;
 
     bool operator==(const CannotExtendTable& rhs) const;
+};
+
+struct CannotCompareUnrelatedTypes
+{
+    TypeId left;
+    TypeId right;
+    AstExprBinary::Op op;
+
+    bool operator==(const CannotCompareUnrelatedTypes& rhs) const;
 };
 
 struct OnlyTablesCanHaveMethods
@@ -224,6 +234,14 @@ struct ModuleHasCyclicDependency
 {
     std::vector<ModuleName> cycle;
     bool operator==(const ModuleHasCyclicDependency& rhs) const;
+};
+
+struct CyclicModuleTopLevelAccess
+{
+    ModuleName cyclicModuleName;
+    Name localName;
+    Name propName;
+    bool operator==(const CyclicModuleTopLevelAccess& rhs) const;
 };
 
 struct FunctionExitsWithoutReturning
@@ -428,6 +446,7 @@ struct CannotAssignToNever
         // when assigning to a property in a union of tables, the properties type
         // is narrowed to the intersection of its type in each variant.
         PropertyNarrowed,
+        IndexerNarrowed
     };
 
     Reason reason;
@@ -454,6 +473,13 @@ struct UserDefinedTypeFunctionError
     std::string message;
 
     bool operator==(const UserDefinedTypeFunctionError& rhs) const;
+};
+
+struct BuiltInTypeFunctionError
+{
+    TypeFunctionError error;
+
+    bool operator==(const BuiltInTypeFunctionError& rhs) const;
 };
 
 struct ReservedIdentifier
@@ -517,13 +543,43 @@ struct RecursiveRestraintViolation
 // Error during subtyping when the inferred bounds of a generic type are incompatible
 struct GenericBoundsMismatch
 {
-    std::string_view genericName;
+    std::string genericName;
     std::vector<TypeId> lowerBounds;
     std::vector<TypeId> upperBounds;
 
-    GenericBoundsMismatch(std::string_view genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet);
+    GenericBoundsMismatch(std::string genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet);
 
     bool operator==(const GenericBoundsMismatch& rhs) const;
+};
+
+// Used `f<<T>>` where f is not a function
+struct InstantiateGenericsOnNonFunction
+{
+    enum class InterestingEdgeCase
+    {
+        None,
+        MetatableCall,
+        Intersection,
+    };
+
+    InterestingEdgeCase interestingEdgeCase;
+
+    bool operator==(const InstantiateGenericsOnNonFunction&) const;
+};
+
+// Provided too many generics inside `f<<T>>`
+struct TypeInstantiationCountMismatch
+{
+    std::optional<std::string> functionName;
+    TypeId functionType;
+
+    size_t providedTypes = 0;
+    size_t maximumTypes = 0;
+
+    size_t providedTypePacks = 0;
+    size_t maximumTypePacks = 0;
+
+    bool operator==(const TypeInstantiationCountMismatch&) const;
 };
 
 // Error when referencing a type function without providing explicit generics.
@@ -541,12 +597,111 @@ struct UnappliedTypeFunction
     bool operator==(const UnappliedTypeFunction& rhs) const;
 };
 
+// Error when we have an ambiguous overload and cannot determine the correct
+// function call.
+//
+//  local f: ((number | string) -> "one") & ((number | boolean) -> "two")
+//  local g = f(42)
+//            ^^^^^ We cannot determine the correct call here
+struct AmbiguousFunctionCall
+{
+    TypeId function;
+    TypePackId arguments;
+
+    bool operator==(const AmbiguousFunctionCall& rhs) const;
+};
+
+// Error when we access an uninitialized field within a class constructor.
+// If fieldName is absent, then `self` was used in an r-value context before all its non nilable fields were initialized.
+struct UninitializedFieldAccess
+{
+    std::optional<std::string> fieldName;
+
+    bool operator==(const UninitializedFieldAccess& rhs) const;
+};
+
+struct ConstructorsShouldNotReturnAnything
+{
+    bool operator==(const ConstructorsShouldNotReturnAnything&) const
+    {
+        return true;
+    }
+};
+
+struct InvalidClassExtension
+{
+    enum Context
+    {
+        ClassIsNotOpen,
+        NotAClass,
+        BaseIsClassInstance,
+    };
+
+    Context context;
+    TypeId baseClass;
+
+    bool operator==(const InvalidClassExtension& rhs) const;
+};
+
+struct IncompatibleClassMethodOverride
+{
+    Name method;
+    Name className;
+    Name superName;
+
+    bool operator==(const IncompatibleClassMethodOverride& rhs) const;
+};
+
+struct IllegalClassPropertyOverride
+{
+    Name property;
+    Name className;
+    Name superName;
+
+    bool operator==(const IllegalClassPropertyOverride& rhs) const;
+};
+
+struct MissingConstructor
+{
+    Name className;
+    Name superName;
+    bool neededForPrivateProps;
+
+    bool operator==(const MissingConstructor& rhs) const;
+};
+
+struct NotIterable
+{
+    TypeId ty;
+
+    bool operator==(const NotIterable& rhs) const;
+};
+
+struct IllegalPrivateAccess
+{
+    enum class Reasoning
+    {
+        UnknownProp, // An unknown prop error where the compiler will error
+        NonMethodContext,
+        NotAClass,
+        UnknownPropOnClass,
+        UnknownPropOnInstance
+    };
+
+    Name className;
+    Name propName;
+    Reasoning reasoning;
+
+    bool operator==(const IllegalPrivateAccess& rhs) const;
+};
+
 using TypeErrorData = Variant<
     TypeMismatch,
     UnknownSymbol,
     UnknownProperty,
     NotATable,
     CannotExtendTable,
+    CannotCompareUnrelatedTypes,
     OnlyTablesCanHaveMethods,
     DuplicateTypeDefinition,
     CountMismatch,
@@ -566,6 +721,7 @@ using TypeErrorData = Variant<
     ExtraInformation,
     DeprecatedApiUsed,
     ModuleHasCyclicDependency,
+    CyclicModuleTopLevelAccess,
     IllegalRequire,
     FunctionExitsWithoutReturning,
     DuplicateGenericParameter,
@@ -591,6 +747,7 @@ using TypeErrorData = Variant<
     UnexpectedTypePackInSubtyping,
     ExplicitFunctionAnnotationRecommended,
     UserDefinedTypeFunctionError,
+    BuiltInTypeFunctionError,
     ReservedIdentifier,
     UnexpectedArrayLikeTableItem,
     CannotCheckDynamicStringFormatCalls,
@@ -599,8 +756,18 @@ using TypeErrorData = Variant<
     MultipleNonviableOverloads,
     RecursiveRestraintViolation,
     GenericBoundsMismatch,
-    UnappliedTypeFunction>;
-
+    UnappliedTypeFunction,
+    InstantiateGenericsOnNonFunction,
+    TypeInstantiationCountMismatch,
+    AmbiguousFunctionCall,
+    UninitializedFieldAccess,
+    ConstructorsShouldNotReturnAnything,
+    InvalidClassExtension,
+    IncompatibleClassMethodOverride,
+    IllegalClassPropertyOverride,
+    MissingConstructor,
+    NotIterable,
+    IllegalPrivateAccess>;
 
 struct TypeErrorSummary
 {
@@ -699,7 +866,7 @@ public:
         , location(location)
     {
     }
-    virtual const char* what() const throw();
+    const char* what() const throw() override;
 
     const std::string message;
     const std::optional<std::string> moduleName;

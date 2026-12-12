@@ -5,7 +5,6 @@
 #include "Luau/AstQuery.h"
 #include "Luau/Autocomplete.h"
 #include "Luau/Common.h"
-#include "Luau/EqSatSimplification.h"
 #include "Luau/ExpectedTypeVisitor.h"
 #include "Luau/ModuleResolver.h"
 #include "Luau/Parser.h"
@@ -31,13 +30,12 @@ LUAU_FASTINT(LuauTypeInferIterationLimit);
 LUAU_FASTINT(LuauTarjanChildLimit)
 
 LUAU_FASTFLAGVARIABLE(DebugLogFragmentsFromAutocomplete)
-LUAU_FASTFLAG(LuauUseWorkspacePropToChooseSolver)
-LUAU_FASTFLAGVARIABLE(LuauFragmentRequiresCanBeResolvedToAModule)
-LUAU_FASTFLAG(LuauFragmentAutocompleteTracksRValueRefinements)
-LUAU_FASTFLAGVARIABLE(LuauPopulateSelfTypesInFragment)
-LUAU_FASTFLAGVARIABLE(LuauForInProvidesRecommendations)
-LUAU_FASTFLAGVARIABLE(LuauFragmentAutocompleteTakesInnermostRefinement)
-LUAU_FASTFLAG(LuauSuggestHotComments)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
+LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
+LUAU_FASTFLAGVARIABLE(LuauAutocompleteIfSlurpsCond)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAGVARIABLE(LuauAutocompleteTypesGlobals)
 
 namespace Luau
 {
@@ -121,7 +119,7 @@ Location getFragmentLocation(AstStat* nearestStatement, const Position& cursorPo
     {
         Location nonEmpty{nearestStatement->location.begin, cursorPosition};
         // If your sibling is a do block, do nothing
-        if (auto doEnd = nearestStatement->as<AstStatBlock>())
+        if (nearestStatement->as<AstStatBlock>())
             return empty;
 
         // If you're inside the body of the function and this is your sibling, empty fragment
@@ -158,27 +156,20 @@ Location getFragmentLocation(AstStat* nearestStatement, const Position& cursorPo
 
         if (auto forStat = nearestStatement->as<AstStatFor>())
         {
-
-            if (FFlag::LuauForInProvidesRecommendations)
-            {
-                if (forStat->step && forStat->step->location.containsClosed(cursorPosition))
-                    return {forStat->step->location.begin, cursorPosition};
-                if (forStat->to && forStat->to->location.containsClosed(cursorPosition))
-                    return {forStat->to->location.begin, cursorPosition};
-                if (forStat->from && forStat->from->location.containsClosed(cursorPosition))
-                    return {forStat->from->location.begin, cursorPosition};
-            }
+            if (forStat->step && forStat->step->location.containsClosed(cursorPosition))
+                return {forStat->step->location.begin, cursorPosition};
+            if (forStat->to && forStat->to->location.containsClosed(cursorPosition))
+                return {forStat->to->location.begin, cursorPosition};
+            if (forStat->from && forStat->from->location.containsClosed(cursorPosition))
+                return {forStat->from->location.begin, cursorPosition};
 
             if (!forStat->hasDo)
                 return nonEmpty;
             else
             {
-                if (FFlag::LuauForInProvidesRecommendations)
-                {
-                    auto completeableExtents = Location{forStat->location.begin, forStat->doLocation.begin};
-                    if (completeableExtents.containsClosed(cursorPosition))
-                        return nonEmpty;
-                }
+                auto completeableExtents = Location{forStat->location.begin, forStat->doLocation.begin};
+                if (completeableExtents.containsClosed(cursorPosition))
+                    return nonEmpty;
 
                 return empty;
             }
@@ -190,12 +181,15 @@ Location getFragmentLocation(AstStat* nearestStatement, const Position& cursorPo
                 return nonEmpty;
             else
             {
-                if (FFlag::LuauForInProvidesRecommendations)
+                auto completeableExtents = Location{forIn->location.begin, forIn->doLocation.begin};
+                if (completeableExtents.containsClosed(cursorPosition))
                 {
-                    auto completeableExtents = Location{forIn->location.begin, forIn->doLocation.begin};
-                    if (completeableExtents.containsClosed(cursorPosition))
+                    if (!forIn->hasIn)
+                        return nonEmpty;
+                    else
                     {
-                        if (!forIn->hasIn)
+                        // [for ... in ... do] - the cursor can either be between [for ... in] or [in ... do]
+                        if (cursorPosition < forIn->inLocation.begin)
                             return nonEmpty;
                         else
                             return Location{forIn->inLocation.begin, cursorPosition};
@@ -214,7 +208,16 @@ Location getFragmentLocation(AstStat* nearestStatement, const Position& cursorPo
                 // wrong.
                 if (ifS->condition->location.begin > cursorPosition)
                     return empty;
-                return Location{ifS->condition->location.begin, cursorPosition};
+                if (FFlag::LuauAutocompleteIfSlurpsCond && ifS->thenLocation)
+                {
+                    Position fragmentBegin = ifS->location.begin;
+                    if (ifS != nearestStatement)
+                        fragmentBegin.column += 4; // `elseif` -> `if`
+
+                    return Location{fragmentBegin, ifS->thenLocation->end};
+                }
+                else
+                    return Location{ifS->condition->location.begin, cursorPosition};
             }
 
             else if (ifS->thenbody->location.containsClosed(cursorPosition))
@@ -339,7 +342,16 @@ std::optional<Position> blockDiffStart(AstStatBlock* blockOld, AstStatBlock* blo
 
         bool isSame = oldStat->classIndex == newStat->classIndex && oldStat->location == newStat->location;
         if (!isSame)
-            return {oldStat->location.begin};
+        {
+            // local x;
+            // +++ x.@1 ++++
+            // if x then
+            // In the case of a diff like Statements{a, b} | Statements{a, c, b} (here, c corresponds to the addition of the index on x `x.@1`)
+            // we want to start the autocomplete region at the earliest differing statement. If we return b's begin unconditionally, we might end up
+            // returning a position that occurs after the cursor position (at c), which will cause fragment autocomplete to return a useless range.
+            // To avoid this, we can produce a more granular diff by returning the earlier begin location instead of the old one.
+            return newStat->location.begin < oldStat->location.begin ? newStat->location.begin : oldStat->location.begin;
+        }
     }
 
     if (oldSize <= stIndex)
@@ -388,7 +400,7 @@ FragmentAutocompleteAncestryResult findAncestryForFragmentParse(AstStatBlock* st
     std::vector<AstNode*> ancestry = findAncestryAtPositionForAutocomplete(stale, cursorPos);
     LUAU_ASSERT(ancestry.size() >= 1);
     // We should only pick up locals that are before the region
-    DenseHashMap<AstName, AstLocal*> localMap{AstName()};
+    DenseHashMap<AstName, AstLocal*> localMap;
     std::vector<AstLocal*> localStack;
 
     for (AstNode* node : ancestry)
@@ -425,13 +437,10 @@ FragmentAutocompleteAncestryResult findAncestryForFragmentParse(AstStatBlock* st
                     {
                         if (globFun->location.contains(cursorPos))
                         {
-                            if (FFlag::LuauPopulateSelfTypesInFragment)
+                            if (auto local = globFun->func->self)
                             {
-                                if (auto local = globFun->func->self)
-                                {
-                                    localStack.push_back(local);
-                                    localMap[local->name] = local;
-                                }
+                                localStack.push_back(local);
+                                localMap[local->name] = local;
                             }
 
                             for (AstLocal* loc : globFun->func->args)
@@ -471,6 +480,55 @@ FragmentAutocompleteAncestryResult findAncestryForFragmentParse(AstStatBlock* st
                             }
                         }
                     }
+                    else if (auto classDecl = stat->as<AstStatClass>())
+                    {
+                        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+                        // If it exists, we include the associated local as part of locals so that within the fragment the class name is defined
+
+                        if (classDecl->declModifier == AstStatClass::DeclModifier::None)
+                        {
+                            if (const AstExprLocal* local = classDecl->exprName->as<AstExprLocal>())
+                            {
+                                localStack.push_back(local->local);
+                                localMap[local->local->name] = local->local;
+                            }
+                        }
+                        else
+                        {
+                            localStack.push_back(classDecl->localName);
+                            localMap[classDecl->localName->name] = classDecl->localName;
+                        }
+
+                        if (classDecl->location.containsClosed(cursorPos))
+                        {
+                            AstExprFunction* currentMethod = nullptr;
+                            for (const auto& decl : classDecl->members)
+                            {
+                                // CLI-199277: This looks a little weird, like we might end up
+                                // autocompleting class method arguments in a position like:
+                                //
+                                //  class Foobar
+                                //      function bazbing(alpha, beta, gamma)
+                                //      end
+                                //      | -- accidentally include args of bazbing here.
+                                //  end
+                                //
+                                if (auto method = decl.get_if<AstClassMethod>())
+                                {
+                                    if (method->function->body->location.begin < cursorPos)
+                                        currentMethod = method->function;
+                                }
+                            }
+                            if (currentMethod)
+                            {
+                                for (AstLocal* v : currentMethod->args)
+                                {
+                                    localStack.push_back(v);
+                                    localMap[v->name] = v;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -484,6 +542,27 @@ FragmentAutocompleteAncestryResult findAncestryForFragmentParse(AstStatBlock* st
                     localStack.push_back(v);
                     localMap[v->name] = v;
                 }
+            }
+        }
+
+        // Add the `if local`/`if const` binding to the local map if the cursor is in the then-body of the `AstStatIf`
+        if (FFlag::LuauExperimentalIfLocalAnalysis)
+        {
+            if (auto ifStat = node->as<AstStatIf>(); ifStat && ifStat->conditionLocal && ifStat->thenbody->location.containsClosed(cursorPos))
+            {
+                localStack.push_back(ifStat->conditionLocal);
+                localMap[ifStat->conditionLocal->name] = ifStat->conditionLocal;
+            }
+        }
+
+        // Add the `while local` binding to the local map if the cursor is in the body of the `AstStatWhile`
+        if (FFlag::LuauExperimentalWhileLocalAnalysis)
+        {
+            if (auto whileStat = node->as<AstStatWhile>();
+                whileStat && whileStat->conditionLocal && whileStat->body->location.containsClosed(cursorPos))
+            {
+                localStack.push_back(whileStat->conditionLocal);
+                localMap[whileStat->conditionLocal->name] = whileStat->conditionLocal;
             }
         }
     }
@@ -606,14 +685,9 @@ struct UsageFinder : public AstVisitor
             mentionedDefs.insert(ref->def);
         if (auto local = expr->as<AstExprLocal>())
         {
-            if (FFlag::LuauFragmentAutocompleteTracksRValueRefinements)
-            {
-                auto def = dfg->getDef(local);
-                localBindingsReferenced.emplace_back(def, local->local);
-                symbolsToRefine.emplace_back(def, Symbol(local->local));
-            }
-            else
-                localBindingsReferenced.emplace_back(dfg->getDef(local), local->local);
+            auto def = dfg->getDef(local);
+            localBindingsReferenced.emplace_back(def, local->local);
+            symbolsToRefine.emplace_back(def, Symbol(local->local));
         }
         return true;
     }
@@ -621,11 +695,8 @@ struct UsageFinder : public AstVisitor
     bool visit(AstExprGlobal* global) override
     {
         globalDefsToPrePopulate.emplace_back(global->name, dfg->getDef(global));
-        if (FFlag::LuauFragmentAutocompleteTracksRValueRefinements)
-        {
-            auto def = dfg->getDef(global);
-            symbolsToRefine.emplace_back(def, Symbol(global->name));
-        }
+        auto def = dfg->getDef(global);
+        symbolsToRefine.emplace_back(def, Symbol(global->name));
         return true;
     }
 
@@ -638,9 +709,9 @@ struct UsageFinder : public AstVisitor
     }
 
     NotNull<DataFlowGraph> dfg;
-    DenseHashSet<Name> declaredAliases{""};
+    DenseHashSet<Name> declaredAliases;
     std::vector<std::pair<const Def*, AstLocal*>> localBindingsReferenced;
-    DenseHashSet<const Def*> mentionedDefs{nullptr};
+    DenseHashSet<const Def*> mentionedDefs;
     std::vector<Name> referencedBindings{""};
     std::vector<std::pair<Name, Name>> referencedImportedBindings{{"", ""}};
     std::vector<std::pair<AstName, const Def*>> globalDefsToPrePopulate;
@@ -667,7 +738,7 @@ void cloneTypesFromFragment(
     UsageFinder f{dfg};
     program->visit(&f);
     // These are defs that have been mentioned. find the appropriate lvalue type and rvalue types and place them in the scope
-    // First - any locals that have been mentioned in the fragment need to be placed in the bindings and lvalueTypes secionts.
+    // First - any locals that have been mentioned in the fragment need to be placed in the bindings and lvalueTypes sections.
 
     for (const auto& d : f.mentionedDefs)
     {
@@ -691,44 +762,28 @@ void cloneTypesFromFragment(
         }
     }
 
-    if (FFlag::LuauFragmentAutocompleteTracksRValueRefinements)
+    for (const auto& [d, syms] : f.symbolsToRefine)
     {
-        for (const auto& [d, syms] : f.symbolsToRefine)
+        for (const Scope* stale = staleScope; stale; stale = stale->parent.get())
         {
-            for (const Scope* stale = staleScope; stale; stale = stale->parent.get())
+            if (auto res = stale->refinements.find(syms); res != stale->refinements.end())
             {
-                if (auto res = stale->refinements.find(syms); res != stale->refinements.end())
-                {
-                    destScope->rvalueRefinements[d] = Luau::cloneIncremental(res->second, *destArena, cloneState, destScope);
-                    // If we've found a refinement, just break, otherwise we might end up doing the wrong thing for:
-                    //
-                    //  type TaggedUnion = { tag: 'a', value: number } | { tag: 'b', value: string }
-                    //  local function foobar(obj: TaggedUnion?)
-                    //      if obj then
-                    //          if obj.tag == 'a'
-                    //              obj.| -- We want the most "narrow" refinement here.
-                    //          end
-                    //      end
-                    //  end
-                    //
-                    // We could find another binding for `syms` and then set _that_.
-                    if (FFlag::LuauFragmentAutocompleteTakesInnermostRefinement)
-                        break;
-                }
-            }
-        }
-    }
-    else if (!staleModule->checkedInNewSolver)
-    {
-        for (const auto& [d, loc] : f.localBindingsReferenced)
-        {
-            for (const Scope* stale = staleScope; stale; stale = stale->parent.get())
-            {
-                if (auto res = stale->refinements.find(Symbol(loc)); res != stale->refinements.end())
-                {
-                    destScope->rvalueRefinements[d] = Luau::cloneIncremental(res->second, *destArena, cloneState, destScope);
-                    break;
-                }
+                if (get<NeverType>(follow(res->second)))
+                    continue;
+                destScope->rvalueRefinements[d] = Luau::cloneIncremental(res->second, *destArena, cloneState, destScope);
+                // If we've found a refinement, just break, otherwise we might end up doing the wrong thing for:
+                //
+                //  type TaggedUnion = { tag: 'a', value: number } | { tag: 'b', value: string }
+                //  local function foobar(obj: TaggedUnion?)
+                //      if obj then
+                //          if obj.tag == 'a'
+                //              obj.| -- We want the most "narrow" refinement here.
+                //          end
+                //      end
+                //  end
+                //
+                // We could find another binding for `syms` and then set _that_.
+                break;
             }
         }
     }
@@ -788,19 +843,17 @@ void cloneTypesFromFragment(
             // in `lvalueTypes`, which was previously written into `destScope`
             destScope->lvalueTypes[def] = *ty;
         }
+        else if (FFlag::LuauAutocompleteTypesGlobals)
+        {
+            // Type function globals (`types`) are only in the stale scope's parents
+            if (auto ty = staleScope->lookup(name))
+                destScope->lvalueTypes[def] = Luau::cloneIncremental(*ty, *destArena, cloneState, destScope);
+        }
     }
 
     // Finally, clone the returnType on the staleScope. This helps avoid potential leaks of free types.
     if (staleScope->returnType)
         destScope->returnType = Luau::cloneIncremental(staleScope->returnType, *destArena, cloneState, destScope);
-}
-
-static FrontendModuleResolver& getModuleResolver_DEPRECATED(Frontend& frontend, std::optional<FrontendOptions> options)
-{
-    if (FFlag::LuauSolverV2 || !options)
-        return frontend.moduleResolver;
-
-    return options->forAutocomplete ? frontend.moduleResolverForAutocomplete : frontend.moduleResolver;
 }
 
 static FrontendModuleResolver& getModuleResolver(Frontend& frontend, std::optional<FrontendOptions> options)
@@ -814,100 +867,6 @@ static FrontendModuleResolver& getModuleResolver(Frontend& frontend, std::option
 bool statIsBeforePos(const AstNode* stat, const Position& cursorPos)
 {
     return (stat->location.begin < cursorPos);
-}
-
-FragmentAutocompleteAncestryResult findAncestryForFragmentParse_DEPRECATED(AstStatBlock* root, const Position& cursorPos)
-{
-    std::vector<AstNode*> ancestry = findAncestryAtPositionForAutocomplete(root, cursorPos);
-    // Should always contain the root AstStat
-    LUAU_ASSERT(ancestry.size() >= 1);
-    DenseHashMap<AstName, AstLocal*> localMap{AstName()};
-    std::vector<AstLocal*> localStack;
-    AstStat* nearestStatement = nullptr;
-    for (AstNode* node : ancestry)
-    {
-        if (auto block = node->as<AstStatBlock>())
-        {
-            for (auto stat : block->body)
-            {
-                if (stat->location.begin <= cursorPos)
-                    nearestStatement = stat;
-            }
-        }
-    }
-    if (!nearestStatement)
-        nearestStatement = ancestry[0]->asStat();
-    LUAU_ASSERT(nearestStatement);
-
-    for (AstNode* node : ancestry)
-    {
-        if (auto block = node->as<AstStatBlock>())
-        {
-            for (auto stat : block->body)
-            {
-                if (statIsBeforePos(stat, nearestStatement->location.begin))
-                {
-                    // This statement precedes the current one
-                    if (auto statLoc = stat->as<AstStatLocal>())
-                    {
-                        for (auto v : statLoc->vars)
-                        {
-                            localStack.push_back(v);
-                            localMap[v->name] = v;
-                        }
-                    }
-                    else if (auto locFun = stat->as<AstStatLocalFunction>())
-                    {
-                        localStack.push_back(locFun->name);
-                        localMap[locFun->name->name] = locFun->name;
-                        if (locFun->location.contains(cursorPos))
-                        {
-                            for (AstLocal* loc : locFun->func->args)
-                            {
-                                localStack.push_back(loc);
-                                localMap[loc->name] = loc;
-                            }
-                        }
-                    }
-                    else if (auto globFun = stat->as<AstStatFunction>())
-                    {
-                        if (globFun->location.contains(cursorPos))
-                        {
-                            for (AstLocal* loc : globFun->func->args)
-                            {
-                                localStack.push_back(loc);
-                                localMap[loc->name] = loc;
-                            }
-                        }
-                    }
-                    else if (auto typeFun = stat->as<AstStatTypeFunction>())
-                    {
-                        if (typeFun->location.contains(cursorPos))
-                        {
-                            for (AstLocal* loc : typeFun->body->args)
-                            {
-                                localStack.push_back(loc);
-                                localMap[loc->name] = loc;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (auto exprFunc = node->as<AstExprFunction>())
-        {
-            if (exprFunc->location.contains(cursorPos))
-            {
-                for (auto v : exprFunc->args)
-                {
-                    localStack.push_back(v);
-                    localMap[v->name] = v;
-                }
-            }
-        }
-    }
-
-    return {std::move(localMap), std::move(localStack), std::move(ancestry), std::move(nearestStatement)};
 }
 
 /**
@@ -973,22 +932,6 @@ static std::pair<size_t, size_t> getDocumentOffsets(std::string_view src, const 
     return {min, len};
 }
 
-ScopePtr findClosestScope_DEPRECATED(const ModulePtr& module, const AstStat* nearestStatement)
-{
-    LUAU_ASSERT(module->hasModuleScope());
-
-    ScopePtr closest = module->getModuleScope();
-
-    // find the scope the nearest statement belonged to.
-    for (const auto& [loc, sc] : module->scopes)
-    {
-        if (loc.encloses(nearestStatement->location) && closest->location.begin <= loc.begin)
-            closest = sc;
-    }
-
-    return closest;
-}
-
 ScopePtr findClosestScope(const ModulePtr& module, const Position& scopePos)
 {
     LUAU_ASSERT(module->hasModuleScope());
@@ -1004,73 +947,6 @@ ScopePtr findClosestScope(const ModulePtr& module, const Position& scopePos)
             closest = sc;
     }
     return closest;
-}
-
-std::optional<FragmentParseResult> parseFragment_DEPRECATED(
-    AstStatBlock* root,
-    AstNameTable* names,
-    std::string_view src,
-    const Position& cursorPos,
-    std::optional<Position> fragmentEndPosition
-)
-{
-    FragmentAutocompleteAncestryResult result = findAncestryForFragmentParse_DEPRECATED(root, cursorPos);
-    AstStat* nearestStatement = result.nearestStatement;
-
-    const Location& rootSpan = root->location;
-    // Did we append vs did we insert inline
-    bool appended = cursorPos >= rootSpan.end;
-    // statement spans multiple lines
-    bool multiline = nearestStatement->location.begin.line != nearestStatement->location.end.line;
-
-    const Position endPos = fragmentEndPosition.value_or(cursorPos);
-
-    // We start by re-parsing everything (we'll refine this as we go)
-    Position startPos = root->location.begin;
-
-    // If we added to the end of the sourceModule, use the end of the nearest location
-    if (appended && multiline)
-        startPos = nearestStatement->location.end;
-    // Statement spans one line && cursorPos is either on the same line or after
-    else if (!multiline && cursorPos.line >= nearestStatement->location.end.line)
-        startPos = nearestStatement->location.begin;
-    else if (multiline && nearestStatement->location.end.line < cursorPos.line)
-        startPos = nearestStatement->location.end;
-    else
-        startPos = nearestStatement->location.begin;
-
-    auto [offsetStart, parseLength] = getDocumentOffsets(src, startPos, endPos);
-    const char* srcStart = src.data() + offsetStart;
-    std::string_view dbg = src.substr(offsetStart, parseLength);
-    FragmentParseResult fragmentResult;
-    fragmentResult.fragmentToParse = std::string(dbg.data(), parseLength);
-    // For the duration of the incremental parse, we want to allow the name table to re-use duplicate names
-    if (FFlag::DebugLogFragmentsFromAutocomplete)
-        logLuau("Fragment Selected", dbg);
-
-    ParseOptions opts;
-    opts.allowDeclarationSyntax = false;
-    opts.captureComments = true;
-    opts.parseFragment = FragmentParseResumeSettings{std::move(result.localMap), std::move(result.localStack), startPos};
-    ParseResult p = Luau::Parser::parse(srcStart, parseLength, *names, *fragmentResult.alloc, std::move(opts));
-    // This means we threw a ParseError and we should decline to offer autocomplete here.
-    if (p.root == nullptr)
-        return std::nullopt;
-
-    std::vector<AstNode*> fabricatedAncestry = std::move(result.ancestry);
-
-    // Get the ancestry for the fragment at the offset cursor position.
-    // Consumers have the option to request with fragment end position, so we cannot just use the end position of our parse result as the
-    // cursor position. Instead, use the cursor position calculated as an offset from our start position.
-    std::vector<AstNode*> fragmentAncestry = findAncestryAtPositionForAutocomplete(p.root, cursorPos);
-    fabricatedAncestry.insert(fabricatedAncestry.end(), fragmentAncestry.begin(), fragmentAncestry.end());
-    if (nearestStatement == nullptr)
-        nearestStatement = p.root;
-    fragmentResult.root = std::move(p.root);
-    fragmentResult.ancestry = std::move(fabricatedAncestry);
-    fragmentResult.nearestStatement = nearestStatement;
-    fragmentResult.commentLocations = std::move(p.commentLocations);
-    return fragmentResult;
 }
 
 static void reportWaypoint(IFragmentAutocompleteReporter* reporter, FragmentAutocompleteWaypoint type)
@@ -1137,16 +1013,16 @@ FragmentTypeCheckResult typecheckFragment_(
 )
 {
     LUAU_TIMETRACE_SCOPE("Luau::typecheckFragment_", "FragmentAutocomplete");
-    freeze(stale->internalTypes);
+    freeze(*stale->internalTypes);
     freeze(stale->interfaceTypes);
-    ModulePtr incrementalModule = std::make_shared<Module>();
+    ModulePtr incrementalModule = std::make_shared<Module>(std::make_shared<TypeArena>());
     incrementalModule->name = stale->name;
     incrementalModule->humanReadableName = "Incremental$" + stale->humanReadableName;
-    incrementalModule->internalTypes.owningModule = incrementalModule.get();
+    incrementalModule->internalTypes->owningModule = incrementalModule.get();
     incrementalModule->interfaceTypes.owningModule = incrementalModule.get();
     incrementalModule->allocator = std::move(astAllocator);
     incrementalModule->checkedInNewSolver = true;
-    unfreeze(incrementalModule->internalTypes);
+    unfreeze(*incrementalModule->internalTypes);
     unfreeze(incrementalModule->interfaceTypes);
 
     /// Setup typecheck limits
@@ -1158,25 +1034,28 @@ FragmentTypeCheckResult typecheckFragment_(
     limits.cancellationToken = opts.cancellationToken;
 
     /// Icehandler
-    NotNull<InternalErrorReporter> iceHandler{&frontend.iceHandler};
+    InternalErrorReporter iceHandler_{frontend.onInternalError, stale->name};
+    NotNull<InternalErrorReporter> iceHandler{&iceHandler_};
     /// Make the shared state for the unifier (recursion + iteration limits)
     UnifierSharedState unifierState{iceHandler};
     unifierState.counters.recursionLimit = FInt::LuauTypeInferRecursionLimit;
     unifierState.counters.iterationLimit = limits.unifierIterationLimit.value_or(FInt::LuauTypeInferIterationLimit);
 
     /// Initialize the normalizer
-    Normalizer normalizer{&incrementalModule->internalTypes, frontend.builtinTypes, NotNull{&unifierState}, SolverMode::New};
+    Normalizer normalizer{incrementalModule->internalTypes.get(), frontend.builtinTypes, NotNull{&unifierState}, SolverMode::New};
 
     /// User defined type functions runtime
     TypeFunctionRuntime typeFunctionRuntime(iceHandler, NotNull{&limits});
 
-    typeFunctionRuntime.allowEvaluation = false;
+    Subtyping subtyping{
+        frontend.builtinTypes, NotNull{incrementalModule->internalTypes.get()}, NotNull{&normalizer}, NotNull{&typeFunctionRuntime}, iceHandler
+    };
+
+    typeFunctionRuntime.allowEvaluation = true;
 
     /// Create a DataFlowGraph just for the surrounding context
     DataFlowGraph dfg = DataFlowGraphBuilder::build(root, NotNull{&incrementalModule->defArena}, NotNull{&incrementalModule->keyArena}, iceHandler);
     reportWaypoint(reporter, FragmentAutocompleteWaypoint::DfgBuildEnd);
-
-    SimplifierPtr simplifier = newSimplifier(NotNull{&incrementalModule->internalTypes}, frontend.builtinTypes);
 
     // IncrementalModule gets moved at the end of the function, so capturing it here will cause SIGSEGV.
     // We'll capture just the name instead, since that's all we need to clean up the requireTrace at the end
@@ -1185,17 +1064,18 @@ FragmentTypeCheckResult typecheckFragment_(
                               frontend.requireTrace.erase(name);
                           }};
 
-    if (FFlag::LuauFragmentRequiresCanBeResolvedToAModule)
-        frontend.requireTrace[incrementalModule->name] = traceRequires(frontend.fileResolver, root, incrementalModule->name);
+    frontend.requireTrace[incrementalModule->name] = traceRequires(frontend.fileResolver, root, incrementalModule->name, limits);
 
 
     FrontendModuleResolver& resolver = getModuleResolver(frontend, opts);
     std::shared_ptr<Scope> freshChildOfNearestScope = std::make_shared<Scope>(nullptr);
-    /// Contraint Generator
+
+    std::unique_ptr<ConstraintGraph> cgraph = std::make_unique<ConstraintGraph>(frontend.builtinTypes);
+
+    /// Constraint Generator
     ConstraintGenerator cg{
         incrementalModule,
         NotNull{&normalizer},
-        NotNull{simplifier.get()},
         NotNull{&typeFunctionRuntime},
         NotNull{&resolver},
         frontend.builtinTypes,
@@ -1205,7 +1085,8 @@ FragmentTypeCheckResult typecheckFragment_(
         nullptr,
         nullptr,
         NotNull{&dfg},
-        {}
+        {},
+        NotNull{cgraph.get()},
     };
 
     CloneState cloneState{frontend.builtinTypes};
@@ -1224,7 +1105,7 @@ FragmentTypeCheckResult typecheckFragment_(
         cloneState,
         closestScope.get(),
         stale,
-        NotNull{&incrementalModule->internalTypes},
+        NotNull{incrementalModule->internalTypes.get()},
         NotNull{&dfg},
         frontend.builtinTypes,
         root,
@@ -1243,17 +1124,18 @@ FragmentTypeCheckResult typecheckFragment_(
     /// Initialize the constraint solver and run it
     ConstraintSolver cs{
         NotNull{&normalizer},
-        NotNull{simplifier.get()},
         NotNull{&typeFunctionRuntime},
         NotNull(cg.rootScope),
-        borrowConstraints(cg.constraints),
-        NotNull{&cg.scopeToFunction},
+        borrowConstraints(FFlag::LuauCyclicRequireTypeInference ? cg.cgraph->constraints : cg.constraints),
+        NotNull{FFlag::LuauCyclicRequireTypeInference ? &cg.cgraph->scopeToFunction : &cg.scopeToFunction},
         incrementalModule,
         NotNull{&resolver},
         {},
         nullptr,
         NotNull{&dfg},
-        std::move(limits)
+        std::move(limits),
+        NotNull{cgraph.get()},
+        NotNull{&subtyping}
     };
 
     try
@@ -1275,176 +1157,23 @@ FragmentTypeCheckResult typecheckFragment_(
         NotNull{&incrementalModule->astTypes},
         NotNull{&incrementalModule->astExpectedTypes},
         NotNull{&incrementalModule->astResolvedTypes},
-        NotNull{&incrementalModule->internalTypes},
+        NotNull{&incrementalModule->astOverloadResolvedTypes},
+        NotNull{incrementalModule->internalTypes.get()},
         frontend.builtinTypes,
         NotNull{freshChildOfNearestScope.get()}
     };
     root->visit(&etv);
 
-    // In frontend we would forbid internal types
-    // because this is just for autocomplete, we don't actually care
-    // We also don't even need to typecheck - just synthesize types as best as we can
-    freeze(incrementalModule->internalTypes);
-    freeze(incrementalModule->interfaceTypes);
-    freshChildOfNearestScope->parent = closestScope;
-    return {std::move(incrementalModule), std::move(freshChildOfNearestScope)};
-}
-
-FragmentTypeCheckResult typecheckFragment__DEPRECATED(
-    Frontend& frontend,
-    AstStatBlock* root,
-    const ModulePtr& stale,
-    const ScopePtr& closestScope,
-    const Position& cursorPos,
-    std::unique_ptr<Allocator> astAllocator,
-    const FrontendOptions& opts,
-    IFragmentAutocompleteReporter* reporter
-)
-{
-    LUAU_TIMETRACE_SCOPE("Luau::typecheckFragment_", "FragmentAutocomplete");
-    freeze(stale->internalTypes);
-    freeze(stale->interfaceTypes);
-    ModulePtr incrementalModule = std::make_shared<Module>();
-    incrementalModule->name = stale->name;
-    incrementalModule->humanReadableName = "Incremental$" + stale->humanReadableName;
-    incrementalModule->internalTypes.owningModule = incrementalModule.get();
-    incrementalModule->interfaceTypes.owningModule = incrementalModule.get();
-    incrementalModule->allocator = std::move(astAllocator);
-    incrementalModule->checkedInNewSolver = true;
-    unfreeze(incrementalModule->internalTypes);
-    unfreeze(incrementalModule->interfaceTypes);
-
-    /// Setup typecheck limits
-    TypeCheckLimits limits;
-    if (opts.moduleTimeLimitSec)
-        limits.finishTime = TimeTrace::getClock() + *opts.moduleTimeLimitSec;
-    else
-        limits.finishTime = std::nullopt;
-    limits.cancellationToken = opts.cancellationToken;
-
-    /// Icehandler
-    NotNull<InternalErrorReporter> iceHandler{&frontend.iceHandler};
-    /// Make the shared state for the unifier (recursion + iteration limits)
-    UnifierSharedState unifierState{iceHandler};
-    unifierState.counters.recursionLimit = FInt::LuauTypeInferRecursionLimit;
-    unifierState.counters.iterationLimit = limits.unifierIterationLimit.value_or(FInt::LuauTypeInferIterationLimit);
-
-    /// Initialize the normalizer
-    Normalizer normalizer{&incrementalModule->internalTypes, frontend.builtinTypes, NotNull{&unifierState}, SolverMode::New};
-
-    /// User defined type functions runtime
-    TypeFunctionRuntime typeFunctionRuntime(iceHandler, NotNull{&limits});
-
-    typeFunctionRuntime.allowEvaluation = false;
-
-    /// Create a DataFlowGraph just for the surrounding context
-    DataFlowGraph dfg = DataFlowGraphBuilder::build(root, NotNull{&incrementalModule->defArena}, NotNull{&incrementalModule->keyArena}, iceHandler);
-    reportWaypoint(reporter, FragmentAutocompleteWaypoint::DfgBuildEnd);
-
-    SimplifierPtr simplifier = newSimplifier(NotNull{&incrementalModule->internalTypes}, frontend.builtinTypes);
-
-    FrontendModuleResolver& resolver =
-        FFlag::LuauUseWorkspacePropToChooseSolver ? getModuleResolver(frontend, opts) : getModuleResolver_DEPRECATED(frontend, opts);
-    std::shared_ptr<Scope> freshChildOfNearestScope = std::make_shared<Scope>(nullptr);
-    /// Contraint Generator
-    ConstraintGenerator cg{
-        incrementalModule,
-        NotNull{&normalizer},
-        NotNull{simplifier.get()},
-        NotNull{&typeFunctionRuntime},
-        NotNull{&resolver},
-        frontend.builtinTypes,
-        iceHandler,
-        freshChildOfNearestScope,
-        frontend.globals.globalTypeFunctionScope,
-        nullptr,
-        nullptr,
-        NotNull{&dfg},
-        {}
-    };
-
-    CloneState cloneState{frontend.builtinTypes};
-    incrementalModule->scopes.emplace_back(root->location, freshChildOfNearestScope);
-    freshChildOfNearestScope->interiorFreeTypes.emplace();
-    freshChildOfNearestScope->interiorFreeTypePacks.emplace();
-    cg.rootScope = freshChildOfNearestScope.get();
-
-    // Create module-local scope for the type function environment
-    ScopePtr localTypeFunctionScope = std::make_shared<Scope>(cg.typeFunctionScope);
-    localTypeFunctionScope->location = root->location;
-    cg.typeFunctionRuntime->rootScope = localTypeFunctionScope;
-
-    reportWaypoint(reporter, FragmentAutocompleteWaypoint::CloneAndSquashScopeStart);
-    cloneTypesFromFragment(
-        cloneState,
-        closestScope.get(),
-        stale,
-        NotNull{&incrementalModule->internalTypes},
-        NotNull{&dfg},
-        frontend.builtinTypes,
-        root,
-        freshChildOfNearestScope.get()
-    );
-    reportWaypoint(reporter, FragmentAutocompleteWaypoint::CloneAndSquashScopeEnd);
-
-    cg.visitFragmentRoot(freshChildOfNearestScope, root);
-
-    for (auto p : cg.scopes)
-        incrementalModule->scopes.emplace_back(std::move(p));
-
-
-    reportWaypoint(reporter, FragmentAutocompleteWaypoint::ConstraintSolverStart);
-
-    /// Initialize the constraint solver and run it
-    ConstraintSolver cs{
-        NotNull{&normalizer},
-        NotNull{simplifier.get()},
-        NotNull{&typeFunctionRuntime},
-        NotNull(cg.rootScope),
-        borrowConstraints(cg.constraints),
-        NotNull{&cg.scopeToFunction},
-        incrementalModule,
-        NotNull{&resolver},
-        {},
-        nullptr,
-        NotNull{&dfg},
-        std::move(limits)
-    };
-
-    try
-    {
-        cs.run();
-    }
-    catch (const TimeLimitError&)
-    {
-        stale->timeout = true;
-    }
-    catch (const UserCancelError&)
-    {
-        stale->cancelled = true;
-    }
-
-    reportWaypoint(reporter, FragmentAutocompleteWaypoint::ConstraintSolverEnd);
-
-    ExpectedTypeVisitor etv{
-        NotNull{&incrementalModule->astTypes},
-        NotNull{&incrementalModule->astExpectedTypes},
-        NotNull{&incrementalModule->astResolvedTypes},
-        NotNull{&incrementalModule->internalTypes},
-        frontend.builtinTypes,
-        NotNull{freshChildOfNearestScope.get()}
-    };
-    root->visit(&etv);
 
     // In frontend we would forbid internal types
     // because this is just for autocomplete, we don't actually care
     // We also don't even need to typecheck - just synthesize types as best as we can
-    freeze(incrementalModule->internalTypes);
+    LUAU_ASSERT(incrementalModule->internalTypes.use_count() == 1);
+    freeze(*incrementalModule->internalTypes);
     freeze(incrementalModule->interfaceTypes);
     freshChildOfNearestScope->parent = closestScope;
     return {std::move(incrementalModule), std::move(freshChildOfNearestScope)};
 }
-
 
 std::pair<FragmentTypeCheckStatus, FragmentTypeCheckResult> typecheckFragment(
     Frontend& frontend,
@@ -1463,8 +1192,7 @@ std::pair<FragmentTypeCheckStatus, FragmentTypeCheckResult> typecheckFragment(
     if (!frontend.allModuleDependenciesValid(moduleName, opts && opts->forAutocomplete))
         return {FragmentTypeCheckStatus::SkipAutocomplete, {}};
 
-    FrontendModuleResolver& resolver =
-        FFlag::LuauUseWorkspacePropToChooseSolver ? getModuleResolver(frontend, opts) : getModuleResolver_DEPRECATED(frontend, opts);
+    FrontendModuleResolver& resolver = getModuleResolver(frontend, opts);
     ModulePtr module = resolver.getModule(moduleName);
     if (!module)
     {
@@ -1487,11 +1215,7 @@ std::pair<FragmentTypeCheckStatus, FragmentTypeCheckResult> typecheckFragment(
     FrontendOptions frontendOptions = opts.value_or(frontend.options);
     const ScopePtr& closestScope = findClosestScope(module, parseResult.scopePos);
     FragmentTypeCheckResult result =
-        FFlag::LuauFragmentRequiresCanBeResolvedToAModule
-            ? typecheckFragment_(frontend, parseResult.root, module, closestScope, cursorPos, std::move(parseResult.alloc), frontendOptions, reporter)
-            : typecheckFragment__DEPRECATED(
-                  frontend, parseResult.root, module, closestScope, cursorPos, std::move(parseResult.alloc), frontendOptions, reporter
-              );
+        typecheckFragment_(frontend, parseResult.root, module, closestScope, cursorPos, std::move(parseResult.alloc), frontendOptions, reporter);
     result.ancestry = std::move(parseResult.ancestry);
     reportFragmentString(reporter, tryParse->fragmentToParse);
     return {FragmentTypeCheckStatus::Success, result};
@@ -1505,61 +1229,31 @@ FragmentAutocompleteStatusResult tryFragmentAutocomplete(
     StringCompletionCallback stringCompletionCB
 )
 {
-    if (FFlag::LuauSuggestHotComments)
+    bool isInHotComment = isWithinHotComment(context.freshParse.hotcomments, cursorPosition);
+    if (isWithinComment(context.freshParse.commentLocations, cursorPosition) && !isInHotComment)
+        return {FragmentAutocompleteStatus::Success, std::nullopt};
+    // TODO: we should calculate fragmentEnd position here, by using context.newAstRoot and cursorPosition
+    try
     {
-        bool isInHotComment = isWithinHotComment(context.freshParse.hotcomments, cursorPosition);
-        if (isWithinComment(context.freshParse.commentLocations, cursorPosition) && !isInHotComment)
-            return {FragmentAutocompleteStatus::Success, std::nullopt};
-        // TODO: we should calculate fragmentEnd position here, by using context.newAstRoot and cursorPosition
-        try
-        {
-            Luau::FragmentAutocompleteResult fragmentAutocomplete = Luau::fragmentAutocomplete(
-                frontend,
-                context.newSrc,
-                moduleName,
-                cursorPosition,
-                context.opts,
-                std::move(stringCompletionCB),
-                context.DEPRECATED_fragmentEndPosition,
-                context.freshParse.root,
-                context.reporter,
-                isInHotComment
-            );
-            return {FragmentAutocompleteStatus::Success, std::move(fragmentAutocomplete)};
-        }
-        catch (const Luau::InternalCompilerError& e)
-        {
-            if (FFlag::DebugLogFragmentsFromAutocomplete)
-                logLuau("tryFragmentAutocomplete exception", e.what());
-            return {FragmentAutocompleteStatus::InternalIce, std::nullopt};
-        }
+        Luau::FragmentAutocompleteResult fragmentAutocomplete = Luau::fragmentAutocomplete(
+            frontend,
+            context.newSrc,
+            moduleName,
+            cursorPosition,
+            context.opts,
+            std::move(stringCompletionCB),
+            context.DEPRECATED_fragmentEndPosition,
+            context.freshParse.root,
+            context.reporter,
+            isInHotComment
+        );
+        return {FragmentAutocompleteStatus::Success, std::move(fragmentAutocomplete)};
     }
-    else
+    catch (const Luau::InternalCompilerError& e)
     {
-        if (isWithinComment(context.freshParse.commentLocations, cursorPosition))
-            return {FragmentAutocompleteStatus::Success, std::nullopt};
-        // TODO: we should calculate fragmentEnd position here, by using context.newAstRoot and cursorPosition
-        try
-        {
-            Luau::FragmentAutocompleteResult fragmentAutocomplete = Luau::fragmentAutocomplete(
-                frontend,
-                context.newSrc,
-                moduleName,
-                cursorPosition,
-                context.opts,
-                std::move(stringCompletionCB),
-                context.DEPRECATED_fragmentEndPosition,
-                context.freshParse.root,
-                context.reporter
-            );
-            return {FragmentAutocompleteStatus::Success, std::move(fragmentAutocomplete)};
-        }
-        catch (const Luau::InternalCompilerError& e)
-        {
-            if (FFlag::DebugLogFragmentsFromAutocomplete)
-                logLuau("tryFragmentAutocomplete exception", e.what());
-            return {FragmentAutocompleteStatus::InternalIce, std::nullopt};
-        }
+        if (FFlag::DebugLogFragmentsFromAutocomplete)
+            logLuau("tryFragmentAutocomplete exception", e.what());
+        return {FragmentAutocompleteStatus::InternalIce, std::nullopt};
     }
 }
 
@@ -1587,20 +1281,20 @@ FragmentAutocompleteResult fragmentAutocomplete(
     auto globalScope = (opts && opts->forAutocomplete) ? frontend.globalsForAutocomplete.globalScope.get() : frontend.globals.globalScope.get();
     if (FFlag::DebugLogFragmentsFromAutocomplete)
         logLuau("Fragment Autocomplete Source Script", src);
-    unfreeze(tcResult.incrementalModule->internalTypes);
+    unfreeze(*tcResult.incrementalModule->internalTypes);
     auto result = Luau::autocomplete_(
         tcResult.incrementalModule,
         frontend.builtinTypes,
-        &tcResult.incrementalModule->internalTypes,
+        tcResult.incrementalModule->internalTypes.get(),
         tcResult.ancestry,
         globalScope,
         tcResult.freshScope,
         cursorPosition,
         frontend.fileResolver,
         std::move(callback),
-        FFlag::LuauSuggestHotComments && isInHotComment
+        isInHotComment
     );
-    freeze(tcResult.incrementalModule->internalTypes);
+    freeze(*tcResult.incrementalModule->internalTypes);
     reportWaypoint(reporter, FragmentAutocompleteWaypoint::AutocompleteEnd);
     return {std::move(tcResult.incrementalModule), tcResult.freshScope.get(), std::move(result)};
 }

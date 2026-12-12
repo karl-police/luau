@@ -8,16 +8,8 @@
 #include "doctest.h"
 
 LUAU_FASTFLAG(LuauInstantiateInSubtyping)
-LUAU_FASTFLAG(LuauSolverV2)
-LUAU_FASTFLAG(LuauReturnMappedGenericPacksFromSubtyping2)
-LUAU_FASTFLAG(LuauIntersectNotNil)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
+LUAU_FASTFLAG(DebugLuauForceOldSolver)
 LUAU_FASTFLAG(DebugLuauAssertOnForcedConstraint)
-LUAU_FASTFLAG(LuauContainsAnyGenericFollowBeforeChecking)
-LUAU_FASTFLAG(LuauSubtypingGenericsDoesntUseVariance)
-LUAU_FASTFLAG(LuauSubtypingReportGenericBoundMismatches)
-LUAU_FASTFLAG(LuauSolverAgnosticStringification)
-LUAU_FASTFLAG(LuauSubtypingGenericPacksDoesntUseVariance)
 
 using namespace Luau;
 
@@ -65,9 +57,78 @@ TEST_CASE_FIXTURE(Fixture, "check_generic_local_function2")
     CHECK_EQ(getBuiltins()->numberType, requireType("y"));
 }
 
+TEST_CASE_FIXTURE(Fixture, "generic_function_parameter_rejects_incompatible_argument")
+{
+    CheckResult result = check(R"(
+        local function call<T>(fn: (T) -> T)
+            fn(nil)
+        end
+
+        call(function(x: number)
+            return x + 1
+        end)
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    const TypeMismatch* mismatch = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(mismatch);
+    CHECK_EQ("T", toString(mismatch->wantedType));
+    CHECK_EQ("nil", toString(mismatch->givenType));
+}
+
+TEST_CASE_FIXTURE(Fixture, "generic_function_parameter_accepts_same_generic")
+{
+    CheckResult result = check(R"(
+        local function call<T>(fn: (T) -> T, value: T)
+            return fn(value)
+        end
+
+        local result = call(function(x: number)
+            return x + 1
+        end, 1)
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(result);
+    CHECK_EQ("number", toString(requireType("result")));
+}
+
+TEST_CASE_FIXTURE(Fixture, "generic_function_parameter_rejects_union_containing_generic")
+{
+    CheckResult result = check(R"(
+        local function call<T>(fn: (T) -> T, value: T | number)
+            return fn(value)
+        end
+    )");
+
+    LUAU_REQUIRE_ERROR_COUNT(1, result);
+    const TypeMismatch* mismatch = get<TypeMismatch>(result.errors[0]);
+    REQUIRE(mismatch);
+    CHECK_EQ("T", toString(mismatch->wantedType));
+    CHECK_EQ("T | number", toString(mismatch->givenType));
+}
+
+TEST_CASE_FIXTURE(Fixture, "generic_function_parameter_nested_in_table_accepts_incompatible_property")
+{
+    CheckResult result = check(R"(
+        local function call<T>(fn: ({ prop: T }) -> ())
+            fn({ prop = nil })
+        end
+
+        call(function(tbl: { prop: number })
+        end)
+    )");
+
+    if (FFlag::DebugLuauForceOldSolver)
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+    else
+    {
+        // FIXME(CLI-225132): This is unsound. The checker should reject `nil` because prop has type `T`.
+        LUAU_REQUIRE_NO_ERRORS(result);
+    }
+}
+
 TEST_CASE_FIXTURE(Fixture, "unions_and_generics")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverAgnosticStringification, true};
     CheckResult result = check(R"(
         type foo = <T>(T | {T}) -> T
         local foo = (nil :: any) :: foo
@@ -78,8 +139,8 @@ TEST_CASE_FIXTURE(Fixture, "unions_and_generics")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    if (FFlag::LuauSolverV2)
-        CHECK_EQ("number | {number}", toString(requireType("res")));
+    if (!FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("number", toString(requireType("res")));
     else // in the old solver, this just totally falls apart
         CHECK_EQ("'a", toString(requireType("res")));
 }
@@ -123,6 +184,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "inferred_local_vars_can_be_polytypes")
         local x: string = f("hi")
         local y: number = f(37)
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -134,6 +196,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "local_vars_can_be_instantiated_polytypes")
         local f: (number)->number = id
         local g: (string)->string = id
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -204,7 +267,7 @@ TEST_CASE_FIXTURE(Fixture, "check_mutual_generic_functions")
 
 TEST_CASE_FIXTURE(Fixture, "check_mutual_generic_functions_unannotated")
 {
-    if (!FFlag::LuauSolverV2)
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -226,7 +289,7 @@ TEST_CASE_FIXTURE(Fixture, "check_mutual_generic_functions_unannotated")
 
 TEST_CASE_FIXTURE(Fixture, "check_mutual_generic_functions_errors")
 {
-    if (!FFlag::LuauSolverV2)
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -330,6 +393,7 @@ TEST_CASE_FIXTURE(Fixture, "infer_generic_function")
         local x: string = id("hi")
         local y: number = id(37)
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 
     TypeId idType = requireType("id");
@@ -353,6 +417,7 @@ TEST_CASE_FIXTURE(Fixture, "infer_generic_local_function")
         local x: string = id("hi")
         local y: number = id(37)
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 
     TypeId idType = requireType("id");
@@ -456,7 +521,7 @@ TEST_CASE_FIXTURE(Fixture, "dont_leak_generic_types")
         local b: boolean = f(true)
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_NO_ERRORS(result);
     }
@@ -479,7 +544,8 @@ TEST_CASE_FIXTURE(Fixture, "dont_leak_inferred_generic_types")
             local y: number = id(37)
         end
     )");
-    if (FFlag::LuauSolverV2)
+
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_NO_ERRORS(result);
     }
@@ -583,6 +649,7 @@ TEST_CASE_FIXTURE(Fixture, "rank_N_types_via_typeof")
         local a: string = f("hi")
         local b: number = f(37)
     )");
+
     LUAU_REQUIRE_NO_ERRORS(result);
 }
 
@@ -639,7 +706,7 @@ TEST_CASE_FIXTURE(Fixture, "generic_type_pack_parentheses")
 
     // This should really error, but the error from the old solver is wrong.
     // `a...` is a generic type pack, and we don't know that it will be non-empty, thus this code may not work.
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         LUAU_REQUIRE_NO_ERRORS(result);
     else
         LUAU_REQUIRE_ERROR_COUNT(1, result);
@@ -657,22 +724,9 @@ TEST_CASE_FIXTURE(Fixture, "better_mismatch_error_messages")
         end
     )");
 
-    SwappedGenericTypeParameter* fErr;
-    SwappedGenericTypeParameter* gErr;
-
-    if (FFlag::LuauSolverV2)
-    {
-        LUAU_REQUIRE_ERROR_COUNT(3, result);
-        // The first error here is an unknown symbol that is redundant with the `fErr`.
-        fErr = get<SwappedGenericTypeParameter>(result.errors[1]);
-        gErr = get<SwappedGenericTypeParameter>(result.errors[2]);
-    }
-    else
-    {
-        LUAU_REQUIRE_ERROR_COUNT(2, result);
-        fErr = get<SwappedGenericTypeParameter>(result.errors[0]);
-        gErr = get<SwappedGenericTypeParameter>(result.errors[1]);
-    }
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
+    SwappedGenericTypeParameter* fErr = get<SwappedGenericTypeParameter>(result.errors[0]);
+    SwappedGenericTypeParameter* gErr = get<SwappedGenericTypeParameter>(result.errors[1]);
 
     REQUIRE(fErr);
     CHECK_EQ(fErr->name, "T");
@@ -792,7 +846,7 @@ local c: C
 local d: D = c
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(2, result);
         const auto genericMismatch = get<GenericTypeCountMismatch>(result.errors[0]);
@@ -823,7 +877,7 @@ local c: C
 local d: D = c
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(2, result);
         const auto genericMismatch = get<GenericTypeCountMismatch>(result.errors[0]);
@@ -855,7 +909,7 @@ local c: C
 local d: D = c
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(2, result);
         const auto genericMismatch = get<GenericTypePackCountMismatch>(result.errors[0]);
@@ -902,7 +956,6 @@ end
 
 TEST_CASE_FIXTURE(Fixture, "generic_functions_should_be_memory_safe")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverAgnosticStringification, true};
     CheckResult result = check(R"(
 --!strict
 -- At one point this produced a UAF
@@ -914,7 +967,7 @@ local y: T<string> = { a = { c = nil, d = 5 }, b = 37 }
 y.a.c = y
     )");
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         LUAU_REQUIRE_ERROR_COUNT(2, result);
         auto mismatch1 = get<TypeMismatch>(result.errors[0]);
@@ -931,13 +984,13 @@ y.a.c = y
     else
     {
         LUAU_REQUIRE_ERROR_COUNT(2, result);
-        const std::string expected = R"(Type 'y' could not be converted into 'T<string>'
+        const std::string expected = R"(Expected this to be exactly 'T<string>', but got 'y'
 caused by:
   Property 'a' is not compatible.
-Type '{| c: T<string>?, d: number |}' could not be converted into 'U<string>'
+Expected this to be exactly 'U<string>', but got '{| c: T<string>?, d: number |}'
 caused by:
   Property 'd' is not compatible.
-Type 'number' could not be converted into 'string' in an invariant context)";
+Expected this to be exactly 'string', but got 'number')";
         CHECK_EQ(expected, toString(result.errors[0]));
     }
 }
@@ -998,8 +1051,6 @@ local TheDispatcher: Dispatcher = {
 
 TEST_CASE_FIXTURE(Fixture, "generic_argument_count_too_few")
 {
-    ScopedFastFlag _{FFlag::LuauReturnMappedGenericPacksFromSubtyping2, true};
-
     CheckResult result = check(R"(
 function test(a: number)
     return 1
@@ -1012,7 +1063,7 @@ wrapper(test)
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         const CountMismatch* cm = get<CountMismatch>(result.errors[0]);
         REQUIRE_MESSAGE(cm, "Expected CountMismatch but got " << result.errors[0]);
@@ -1026,8 +1077,6 @@ wrapper(test)
 
 TEST_CASE_FIXTURE(Fixture, "generic_argument_count_too_many")
 {
-    ScopedFastFlag _{FFlag::LuauReturnMappedGenericPacksFromSubtyping2, true};
-
     CheckResult result = check(R"(
 function test2(a: number, b: string)
     return 1
@@ -1040,7 +1089,7 @@ wrapper(test2, 1, "", 3)
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         const CountMismatch* cm = get<CountMismatch>(result.errors[0]);
         REQUIRE_MESSAGE(cm, "Expected CountMismatch but got " << result.errors[0]);
@@ -1070,22 +1119,20 @@ wrapper(test2, 1, "")
 
 TEST_CASE_FIXTURE(Fixture, "generic_argument_pack_type_inferred_from_return")
 {
-    ScopedFastFlag _{FFlag::LuauReturnMappedGenericPacksFromSubtyping2, true};
-
     CheckResult result = check(R"(
-function test2(a: number)
-    return "hello"
-end
+        function test2(a: number)
+            return "hello"
+        end
 
-function wrapper<A...>(f: (number) -> A..., ...: A...)
-end
+        function wrapper<A...>(f: (number) -> A..., ...: A...)
+        end
 
-wrapper(test2, 1)
+        wrapper(test2, 1)
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, result);
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         const TypeMismatch* tm = get<TypeMismatch>(result.errors[0]);
         REQUIRE_MESSAGE(tm, "Expected TypeMismatch but got " << result.errors[0]);
@@ -1094,14 +1141,12 @@ wrapper(test2, 1)
     }
     else
     {
-        CHECK_EQ(toString(result.errors[0]), R"(Type 'number' could not be converted into 'string')");
+        CHECK_EQ(toString(result.errors[0]), R"(Expected this to be 'string', but got 'number')");
     }
 }
 
 TEST_CASE_FIXTURE(Fixture, "generic_argument_pack_type_inferred_from_return_no_error")
 {
-    ScopedFastFlag _{FFlag::LuauReturnMappedGenericPacksFromSubtyping2, true};
-
     CheckResult result = check(R"(
 function test2(a: number)
     return "hello"
@@ -1118,8 +1163,6 @@ wrapper(test2, "hello")
 
 TEST_CASE_FIXTURE(Fixture, "nested_generic_argument_type_packs")
 {
-    ScopedFastFlag _{FFlag::LuauReturnMappedGenericPacksFromSubtyping2, true};
-
     CheckResult result = check(R"(
 function test2(a: number)
     return 3
@@ -1144,7 +1187,7 @@ wrapper(foo, test2, "3") -- not ok (type mismatch, string instead of number)
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(3, result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CHECK_EQ(result.errors[0].location, Location{{18, 0}, {18, 7}});
         CountMismatch* cm = get<CountMismatch>(result.errors[0]);
@@ -1170,7 +1213,7 @@ wrapper(foo, test2, "3") -- not ok (type mismatch, string instead of number)
     {
         CHECK_EQ(toString(result.errors[0]), R"(Argument count mismatch. Function 'wrapper' expects 3 arguments, but 4 are specified)");
         CHECK_EQ(toString(result.errors[1]), R"(Argument count mismatch. Function 'wrapper' expects 3 arguments, but only 2 are specified)");
-        CHECK_EQ(toString(result.errors[2]), R"(Type 'string' could not be converted into 'number')");
+        CHECK_EQ(toString(result.errors[2]), R"(Expected this to be 'number', but got 'string')");
     }
 }
 
@@ -1184,9 +1227,9 @@ TEST_CASE_FIXTURE(Fixture, "generic_function")
 
     LUAU_REQUIRE_NO_ERRORS(result);
 
-    CHECK_EQ("<a>(a) -> a", toString(requireType("id")));
-    CHECK_EQ(*getBuiltins()->numberType, *requireType("a"));
-    CHECK_EQ(*getBuiltins()->nilType, *requireType("b"));
+    CHECK_EQ("<T>(T) -> T", toString(requireType("id")));
+    CHECK("number" == toString(requireType("a")));
+    CHECK("nil" == toString(requireType("b")));
 }
 
 TEST_CASE_FIXTURE(Fixture, "generic_table_method")
@@ -1313,7 +1356,7 @@ TEST_CASE_FIXTURE(Fixture, "instantiate_generic_function_in_assignments")
         function bar()
             local c: ((number)->number, number)->number = foo -- no error
             c = foo -- no error
-            local d: ((number)->number, string)->number = foo -- error from arg 2 (string) not being convertable to number from the call a(b)
+            local d: ((number)->number, string)->number = foo -- error from arg 2 (string) not being convertible to number from the call a(b)
         end
     )");
 
@@ -1326,8 +1369,8 @@ TEST_CASE_FIXTURE(Fixture, "instantiate_generic_function_in_assignments")
     // either the instantiate in subtyping flag _or_ the new solver flags
     // are set, assert that we're getting back the original generic
     // function definition.
-    if (FFlag::LuauInstantiateInSubtyping || FFlag::LuauSolverV2)
-        CHECK_EQ("<a, b...>((a) -> (b...), a) -> (b...)", toString(tm->givenType));
+    if (FFlag::LuauInstantiateInSubtyping || !FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("<T, U...>((T) -> (U...), T) -> (U...)", toString(tm->givenType));
     else
         CHECK_EQ("((number) -> number, number) -> number", toString(tm->givenType));
 }
@@ -1353,8 +1396,8 @@ TEST_CASE_FIXTURE(Fixture, "instantiate_generic_function_in_assignments2")
     // either the instantiate in subtyping flag _or_ the new solver flags
     // are set, assert that we're getting back the original generic
     // function definition.
-    if (FFlag::LuauInstantiateInSubtyping || FFlag::LuauSolverV2)
-        CHECK_EQ("<a, b...>((a) -> (b...), a) -> (b...)", toString(tm->givenType));
+    if (FFlag::LuauInstantiateInSubtyping || !FFlag::DebugLuauForceOldSolver)
+        CHECK_EQ("<T, U...>((T) -> (U...), T) -> (U...)", toString(tm->givenType));
     else
         CHECK_EQ("((string) -> number, string) -> number", toString(*tm->givenType));
 }
@@ -1369,7 +1412,7 @@ local a: Self<Table>
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ(toString(requireType("a")), "Table<Table>");
     else
         CHECK_EQ(toString(requireType("a")), "Table");
@@ -1388,7 +1431,7 @@ TEST_CASE_FIXTURE(Fixture, "no_stack_overflow_from_quantifying")
 
     std::optional<TypeId> t0 = lookupType("t0");
     REQUIRE(t0);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         CHECK_EQ("any", toString(*t0));
     else
         CHECK_EQ("*error-type*", toString(*t0));
@@ -1406,7 +1449,7 @@ TEST_CASE_FIXTURE(Fixture, "no_stack_overflow_from_quantifying")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "infer_generic_function_function_argument")
 {
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         CheckResult result = check(R"(
             local function sum<a>(x: a, y: a, f: (a, a) -> add<a>)
@@ -1450,7 +1493,6 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "infer_generic_function_function_argument_2")
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "infer_generic_function_function_argument_3")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverAgnosticStringification, true};
     CheckResult result = check(R"(
         local function foldl<a, b>(arr: {a}, init: b, f: (b, a) -> b)
             local r = init
@@ -1464,7 +1506,7 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "infer_generic_function_function_argument_3")
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
         REQUIRE_EQ("{ c: number, s: number } | { c: number, s: number }", toString(requireType("r")));
     else
         REQUIRE_EQ("{| c: number, s: number |}", toString(requireType("r")));
@@ -1475,42 +1517,54 @@ TEST_CASE_FIXTURE(Fixture, "infer_generic_function_function_argument_overloaded_
     CheckResult result = check(R"(
         local g12: (<T>(T, (T) -> T) -> T) & (<T>(T, T, (T, T) -> T) -> T)
 
-        g12(1, function(x) return x + x end)
-        g12(1, 2, function(x, y) return x + y end)
+        local a = g12(1, function(x) return x + x end)
+        local b = g12(1, 2, function(x, y) return x + y end)
     )");
 
-    LUAU_REQUIRE_NO_ERRORS(result);
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        LUAU_REQUIRE_ERROR_COUNT(1, result);
+        CHECK_EQ("number | number", toString(requireType("a")));
+        // Prior this contained a leaked generic, so we'd report no type errors.
+        CHECK_EQ("add<unknown, unknown> | number", toString(requireType("b")));
+    }
+    else
+    {
+        LUAU_REQUIRE_NO_ERRORS(result);
+        CHECK_EQ("number", toString(requireType("a")));
+        CHECK_EQ("number", toString(requireType("b")));
+    }
 }
 
 TEST_CASE_FIXTURE(Fixture, "infer_generic_function_function_overloaded_pt_2")
 {
-    ScopedFastFlag _[] = {
-        {FFlag::LuauSubtypingReportGenericBoundMismatches, true},
-        {FFlag::LuauSubtypingGenericsDoesntUseVariance, true},
-    };
     CheckResult result = check(R"(
         local g12: (<T>(T, (T) -> T) -> T) & (<T>(T, T, (T, T) -> T) -> T)
 
-        g12({x=1}, function(x) return {x=-x.x} end)
-        g12({x=1}, {x=2}, function(x, y) return {x=x.x + y.x} end)
+        local a = g12({x=1}, function(x) return {x=-x.x} end)
+        local b = g12({x=1}, {x=2}, function(x, y) return {x=x.x + y.x} end)
     )");
 
-    if (FFlag::LuauSolverV2)
-        LUAU_REQUIRE_ERROR_COUNT(2, result); // FIXME CLI-161355
+    if (!FFlag::DebugLuauForceOldSolver)
+    {
+        // FIXME CLI-161355: That's not _good_ but it's an improvement.
+        LUAU_REQUIRE_ERROR_COUNT(2, result);
+        CHECK_EQ("{ x: number } | { x: unm<unknown> }", toString(requireType("a")));
+        CHECK_EQ("{ x: add<unknown, unknown> } | { x: number } | { x: number }", toString(requireType("b")));
+    }
     else
+    {
         LUAU_REQUIRE_NO_ERRORS(result);
+        CHECK_EQ("{| x: number |}", toString(requireType("a")));
+        CHECK_EQ("{| x: number |}", toString(requireType("b")));
+    }
 }
 
-// Important FIXME CLI-161128: This test exposes some problems with overload
-// selection and generic type substitution when
 TEST_CASE_FIXTURE(BuiltinsFixture, "do_not_infer_generic_functions")
 {
-    ScopedFastFlag _[] = {
-        {FFlag::LuauEagerGeneralization4, true},
-    };
     CheckResult result;
 
-    if (FFlag::LuauSolverV2)
+    if (!FFlag::DebugLuauForceOldSolver)
     {
         result = check(R"(
             local function sum<T>(x: T, y: T, z: (T, T) -> T) return z(x, y) end
@@ -1527,11 +1581,12 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "do_not_infer_generic_functions")
             ) -- type binders are not inferred
         )");
 
-        CHECK("add<X, X> | number" == toString(requireType("b"))); // FIXME CLI-161128
+        // FIXME: When we solve for `T` for `sum` on line 4, we effectively
+        // end up with `number | add<number, number>` and don't know we need
+        // to simplify it later.
+        CHECK("number | number" == toString(requireType("b")));
         CHECK("<T>(T, T, (T, T) -> T) -> T" == toString(requireType("sum")));
         CHECK("<T>(T, T, (T, T) -> T) -> T" == toString(requireTypeAtPosition({7, 29})));
-        LUAU_REQUIRE_ERROR_COUNT(1, result); // FIXME CLI-161128
-        CHECK(get<ExplicitFunctionAnnotationRecommended>(result.errors[0]));
     }
     else
     {
@@ -1545,13 +1600,14 @@ TEST_CASE_FIXTURE(BuiltinsFixture, "do_not_infer_generic_functions")
             local b = sumrec(sum) -- ok
             local c = sumrec(function(x, y, f) return f(x, y) end) -- type binders are not inferred
         )");
-        LUAU_REQUIRE_NO_ERRORS(result);
     }
+
+    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "do_not_infer_generic_functions_2")
 {
-    ScopedFastFlag _[] = {{FFlag::LuauSolverV2, true}, {FFlag::LuauSubtypingGenericsDoesntUseVariance, true}};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
         type t = <a>(a, a, (a, a) -> a) -> a
@@ -1655,7 +1711,7 @@ TEST_CASE_FIXTURE(Fixture, "quantify_functions_with_no_generics")
         end
     )");
 
-    CHECK("<a, b...>((a) -> (b...), a) -> (b...)" == toString(requireType("foo")));
+    CHECK("<T, U...>((T) -> (U...), T) -> (U...)" == toString(requireType("foo")));
 }
 
 TEST_CASE_FIXTURE(Fixture, "quantify_functions_even_if_they_have_an_explicit_generic")
@@ -1666,7 +1722,7 @@ TEST_CASE_FIXTURE(Fixture, "quantify_functions_even_if_they_have_an_explicit_gen
         end
     )");
 
-    CHECK("<X, a...>((X) -> (a...), X) -> (a...)" == toString(requireType("foo")));
+    CHECK("<X, T...>((X) -> (T...), X) -> (T...)" == toString(requireType("foo")));
 }
 
 TEST_CASE_FIXTURE(Fixture, "no_extra_quantification_for_generic_functions")
@@ -1786,7 +1842,7 @@ TEST_CASE_FIXTURE(Fixture, "missing_generic_type_parameter")
 
 TEST_CASE_FIXTURE(Fixture, "generic_implicit_explicit_name_clash")
 {
-    ScopedFastFlag _{FFlag::LuauSolverV2, true};
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
 
     auto result = check(R"(
         function apply<a>(func, argument: a)
@@ -1794,14 +1850,14 @@ TEST_CASE_FIXTURE(Fixture, "generic_implicit_explicit_name_clash")
         end
     )");
 
-    CHECK("<a, b...>((a) -> (b...), a) -> (b...)" == toString(requireType("apply")));
+    CHECK("<a, T...>((a) -> (T...), a) -> (T...)" == toString(requireType("apply")));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_type_functions_work_in_subtyping")
 {
     DOES_NOT_PASS_NEW_SOLVER_GUARD();
 
-    if (!FFlag::LuauSolverV2)
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -1819,7 +1875,7 @@ TEST_CASE_FIXTURE(Fixture, "generic_type_subtyping_nested_bounds_with_new_mappin
 {
     // Test shows how going over mapped generics in a subtyping check can generate more mapped generics when making a subtyping check between bounds.
     // It has previously caused iterator invalidation in the new solver, but this specific test doesn't trigger a UAF, only shows an example.
-    if (!FFlag::LuauSolverV2)
+    if (FFlag::DebugLuauForceOldSolver)
         return;
 
     CheckResult result = check(R"(
@@ -1831,7 +1887,7 @@ function updateReducer<S, I, A>(reducer: (S, A) -> S, initialArg: I, init: ((I) 
 end
 
 function basicStateReducer<S>(state: S, action: BasicStateAction<S>): S
-    return action
+    return action :: S
 end
 
 function updateState<S>(initialState: (() -> S) | S): (S, Dispatch<BasicStateAction<S>>)
@@ -1845,8 +1901,7 @@ end
 TEST_CASE_FIXTURE(Fixture, "generic_type_packs_shouldnt_be_bound_to_themselves")
 {
     ScopedFastFlag flags[] = {
-        {FFlag::LuauSolverV2, true},
-        {FFlag::LuauEagerGeneralization4, true},
+        {FFlag::DebugLuauForceOldSolver, false},
     };
 
     CheckResult result = check(R"(
@@ -1882,12 +1937,11 @@ end
     )");
 
     // Note: we just need this test not to crash
-    LUAU_REQUIRE_ERROR_COUNT(5, result);
+    LUAU_REQUIRE_ERROR_COUNT(2, result);
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "follow_bound_type_packs_in_generic_type_visitor")
 {
-    ScopedFastFlag _{FFlag::LuauContainsAnyGenericFollowBeforeChecking, true};
     // Note: we just need this test not to crash
     check(R"(
 function (_(_,_,nil))
@@ -1902,8 +1956,6 @@ end
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f<A>(foo: (A) -> ()): () end
 function g<B...>(...: B...): () end
@@ -1915,8 +1967,6 @@ f(g)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_2")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f(foo: (number) -> (number)): () end
 type T = <A...>(A...) -> A...
@@ -1929,8 +1979,6 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_3")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f(foo: <B...>(B...) -> B...): () end
 type T = <A...>(A...) -> A...
@@ -1943,8 +1991,7 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_4")
 {
-    ScopedFastFlag sff1{FFlag::LuauSolverV2, true};
-    ScopedFastFlag sff2{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
+    ScopedFastFlag sff1{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
 function f(foo: <A...>(A...) -> A...): () end
@@ -1958,8 +2005,6 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_5")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f(foo: (number) -> number): () end
 type T = <A...>(A...) -> number
@@ -1972,8 +2017,6 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_6")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f(foo: (...number) -> number): () end
 type T = <A...>(A...) -> number
@@ -1986,8 +2029,6 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_7")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f(foo: () -> ()): () end
 type T = <A...>() -> A...
@@ -2000,8 +2041,6 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "generic_packs_in_contravariant_position_8")
 {
-    ScopedFastFlag sff{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 function f(foo: () -> ()): () end
 type T = <A...>(A...) -> A...
@@ -2014,8 +2053,7 @@ f(t)
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "nested_generic_packs")
 {
-    ScopedFastFlag sff{FFlag::LuauSolverV2, true};
-    ScopedFastFlag sff1{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
+    ScopedFastFlag sff{FFlag::DebugLuauForceOldSolver, false};
 
     CheckResult result = check(R"(
 type T = <A...>(A...) -> (<A...>(A...) -> ())
@@ -2029,7 +2067,6 @@ local u: U = t
 
 TEST_CASE_FIXTURE(Fixture, "ensure_that_invalid_generic_instantiations_error")
 {
-    ScopedFastFlag _[] = {{FFlag::LuauSubtypingGenericsDoesntUseVariance, true}, {FFlag::LuauSubtypingReportGenericBoundMismatches, true}};
     CheckResult res = check(R"(
         local func: <T>(T, (T) -> ()) -> () = nil :: any
         local foobar: (number) -> () = nil :: any
@@ -2037,15 +2074,11 @@ TEST_CASE_FIXTURE(Fixture, "ensure_that_invalid_generic_instantiations_error")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, res);
-    if (FFlag::LuauSolverV2)
-        CHECK(get<GenericBoundsMismatch>(res.errors[0]));
-    else
-        CHECK(get<TypeMismatch>(res.errors[0]));
+    CHECK(get<TypeMismatch>(res.errors[0]));
 }
 
 TEST_CASE_FIXTURE(Fixture, "ensure_that_invalid_generic_instantiations_error_1")
 {
-    ScopedFastFlag _[] = {{FFlag::LuauSubtypingGenericsDoesntUseVariance, true}, {FFlag::LuauSubtypingReportGenericBoundMismatches, true}};
     CheckResult res = check(R"(
         --!strict
 
@@ -2059,16 +2092,11 @@ TEST_CASE_FIXTURE(Fixture, "ensure_that_invalid_generic_instantiations_error_1")
     )");
 
     LUAU_REQUIRE_ERROR_COUNT(1, res);
-    if (FFlag::LuauSolverV2)
-        CHECK(get<GenericBoundsMismatch>(res.errors[0]));
-    else
-        CHECK(get<TypeMismatch>(res.errors[0]));
+    CHECK(get<TypeMismatch>(res.errors[0]));
 }
 
 TEST_CASE_FIXTURE(BuiltinsFixture, "xpcall_should_work_with_generics")
 {
-    ScopedFastFlag _{FFlag::LuauSubtypingGenericPacksDoesntUseVariance, true};
-
     CheckResult result = check(R"(
 --!strict
 local v: (number) -> (number) = nil :: any
@@ -2079,6 +2107,148 @@ xpcall(v, print, x)
     )");
 
     LUAU_REQUIRE_NO_ERRORS(result);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "gh1985_array_of_union_for_generic")
+{
+    CheckResult res = check(R"(
+        local function clear<T>(arr: { T }) table.clear(arr) end
+        local a: { true | false }
+        -- This obviously shouldn't error, '{ true | false }' should fit '{ T }'
+        -- TypeError: The generic type parameter Twas found to have invalid bounds. Its lower bounds were [true, false], and its upper bounds were [true].
+        clear(a)
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(res);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "gh1985_array_of_union_for_generic_2")
+{
+    CheckResult res = check(R"(
+        local function id<T>(arr: { T }): { T } return arr end
+        local a: { true | false }
+        local b = id(a)
+    )");
+
+    LUAU_REQUIRE_NO_ERRORS(res);
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "table_isfrozen_and_clear_work_on_any_table")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        type Array<T> = { [number]: T }
+        type Object = { [string]: any }
+
+        return function(t: Object | Array<any>)
+            if not table.isfrozen(t) then
+                table.clear(t)
+            end
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(Fixture, "cli_179086_dont_ignore_explicit_variadics")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        --!strict
+
+        type Example<T...> = { Method: (T...) -> () }
+
+        local function CreateExample<T...>(Method: (T...) -> ()): Example<T...>
+            local self = {}
+            self.Method = Method
+            return self
+        end
+
+        local Object: Example<string> = CreateExample(function(a: string) end)
+
+        Object.Method("Hello World!")
+    )"));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "oss_2075_generic_packs_should_not_be_dropped")
+{
+    LUAU_REQUIRE_NO_ERRORS(check(R"(
+        local function f<Return...>(callback: () -> Return...) end
+
+        f(function()
+            return 3
+        end)
+
+        local function g<Rest...>(callback: (x: string, Rest...) -> any) end
+        g(error)
+
+        type X<T...> = {
+            value: () -> T...,
+        }
+
+        local function foo<T...>(x: X<T...>) end
+
+        local function bar(x: X<string, number>)
+            foo(x)
+        end
+    )"));
+}
+
+TEST_CASE_FIXTURE(Fixture, "variadic_generics_dont_leak")
+{
+    CheckResult res = check(R"(
+        local function makeApplier<A..., R...>(f: (A...) -> (R...))
+            return function (... : A...): R...
+                f(...)
+            end
+        end
+        local function add(x: number, y: number): number return x + y end
+        local f = makeApplier(add)
+    )");
+
+    CHECK_EQ("(number, number) -> number", toString(requireType("f")));
+}
+
+TEST_CASE_FIXTURE(Fixture, "id_function_do_not_leak_generic")
+{
+    ScopedFastFlag _{FFlag::DebugLuauForceOldSolver, false};
+
+    CheckResult result = check(R"(
+        local function id<T>(t: T) return t end
+        local function foo(x)
+            id(x)
+        end
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
+
+    CHECK_EQ("(unknown) -> ()", toString(requireType("foo")));
+}
+
+TEST_CASE_FIXTURE(BuiltinsFixture, "cli_185450_instantiate_generics_prior_to_pushing")
+{
+    DOES_NOT_PASS_OLD_SOLVER_GUARD();
+
+    CheckResult result = check(R"(
+        export type Parent = {
+            Func1:<P...> (self: Parent, value: boolean, P...) -> (Parent?),
+            Func2: (self: Parent, value: boolean) -> (Parent?),
+        }
+
+        export type Child = {
+            Parent: Parent,
+            Func: (self: Child) -> (Child?),
+        }
+
+        local Parent = {} :: Parent
+        local Child = {} :: Child
+
+        function Parent:Func1(value, ...)
+            if value then return self else return nil end
+        end
+
+        function Parent:Func2(value)
+            if value then return self else return nil end
+        end
+
+        function Child:Func()
+            if math.random() > 0.5 then return self else return nil end
+        end
+    )");    LUAU_REQUIRE_NO_ERRORS(result);
 }
 
 TEST_SUITE_END();

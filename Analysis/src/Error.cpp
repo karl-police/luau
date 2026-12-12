@@ -17,10 +17,10 @@
 #include <unordered_set>
 
 LUAU_FASTINTVARIABLE(LuauIndentTypeMismatchMaxTypeLength, 10)
-LUAU_FASTFLAG(LuauEagerGeneralization4)
-
-LUAU_FASTFLAG(LuauSolverAgnosticStringification)
-LUAU_FASTFLAGVARIABLE(LuauNewNonStrictReportsOneIndexedErrors)
+LUAU_FASTINTVARIABLE(LuauCyclicSccWarningDisplayLimit, 10)
+LUAU_FASTFLAG(LuauCyclicRequireTypeInference)
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(LuauAssignIndexHandlesUnions)
 
 static std::string wrongNumberOfArgsString(
     size_t expectedCount,
@@ -72,22 +72,6 @@ namespace Luau
 {
 
 // this list of binary operator type functions is used for better stringification of type functions errors
-static const std::unordered_map<std::string, const char*> DEPRECATED_kBinaryOps{
-    {"add", "+"},
-    {"sub", "-"},
-    {"mul", "*"},
-    {"div", "/"},
-    {"idiv", "//"},
-    {"pow", "^"},
-    {"mod", "%"},
-    {"concat", ".."},
-    {"and", "and"},
-    {"or", "or"},
-    {"lt", "< or >="},
-    {"le", "<= or >"},
-    {"eq", "== or ~="}
-};
-
 static const std::unordered_map<std::string, const char*> kBinaryOps{
     {"add", "+"},
     {"sub", "-"},
@@ -107,7 +91,6 @@ static const std::unordered_map<std::string, const char*> kUnaryOps{{"unm", "-"}
 
 // this list of type functions will receive a special error indicating that the user should file a bug on the GitHub repository
 // putting a type function in this list indicates that it is expected to _always_ reduce
-static const std::unordered_set<std::string> DEPRECATED_kUnreachableTypeFunctions{"refine", "singleton", "union", "intersect"};
 static const std::unordered_set<std::string> kUnreachableTypeFunctions{"refine", "singleton", "union", "intersect", "and", "or"};
 
 struct ErrorConverter
@@ -134,9 +117,23 @@ struct ErrorConverter
             std::string given = givenModule ? quote(givenType) + " from " + quote(*givenModule) : quote(givenType);
             std::string wanted = wantedModule ? quote(wantedType) + " from " + quote(*wantedModule) : quote(wantedType);
             size_t luauIndentTypeMismatchMaxTypeLength = size_t(FInt::LuauIndentTypeMismatchMaxTypeLength);
+            if (get<NeverType>(follow(tm.wantedType)))
+            {
+                if (givenType.length() <= luauIndentTypeMismatchMaxTypeLength)
+                    return "Expected this to be unreachable, but got " + given;
+                return "Expected this to be unreachable, but got\n\t" + given;
+            }
+
+            if (tm.context == TypeMismatch::InvariantContext)
+            {
+                if (givenType.length() <= luauIndentTypeMismatchMaxTypeLength || wantedType.length() <= luauIndentTypeMismatchMaxTypeLength)
+                    return "Expected this to be exactly " + wanted + ", but got " + given;
+                return "Expected this to be exactly\n\t" + wanted + "\nbut got\n\t" + given;
+            }
+
             if (givenType.length() <= luauIndentTypeMismatchMaxTypeLength || wantedType.length() <= luauIndentTypeMismatchMaxTypeLength)
-                return "Type " + given + " could not be converted into " + wanted;
-            return "Type\n\t" + given + "\ncould not be converted into\n\t" + wanted;
+                return "Expected this to be " + wanted + ", but got " + given;
+            return "Expected this to be\n\t" + wanted + "\nbut got\n\t" + given;
         };
 
         if (givenTypeName == wantedTypeName)
@@ -176,10 +173,6 @@ struct ErrorConverter
         {
             result += "; " + tm.reason;
         }
-        else if (tm.context == TypeMismatch::InvariantContext)
-        {
-            result += " in an invariant context";
-        }
 
         return result;
     }
@@ -189,7 +182,7 @@ struct ErrorConverter
         switch (e.context)
         {
         case UnknownSymbol::Binding:
-            return "Unknown global '" + e.name + "'";
+            return "Unknown global '" + e.name + "'; consider assigning to it first";
         case UnknownSymbol::Type:
             return "Unknown type '" + e.name + "'";
         }
@@ -203,8 +196,18 @@ struct ErrorConverter
         TypeId t = follow(e.table);
         if (get<TableType>(t))
             return "Key '" + e.key + "' not found in table '" + Luau::toString(t) + "'";
-        else if (get<ExternType>(t))
-            return "Key '" + e.key + "' not found in class '" + Luau::toString(t) + "'";
+        else if (const ExternType* ex = get<ExternType>(t))
+        {
+            if (FFlag::DebugLuauUserDefinedClasses && ex->relation)
+            {
+                if (ex->relation->get_if<Obj>())
+                    return "Property '" + e.key + "' not found in class '" + Luau::toString(t) + "'";
+                else
+                    return "Property '" + e.key + "' not found in instance of class '" + Luau::toString(t) + "'";
+            }
+            else
+                return "Key '" + e.key + "' not found in external type '" + Luau::toString(t) + "'";
+        }
         else
             return "Type '" + Luau::toString(e.table) + "' does not have key '" + e.key + "'";
     }
@@ -230,6 +233,11 @@ struct ErrorConverter
         return "";
     }
 
+    std::string operator()(const Luau::CannotCompareUnrelatedTypes& e) const
+    {
+        return "Cannot compare unrelated types '" + toString(e.left) + "' and '" + toString(e.right) + "' with '" + toString(e.op) + "'";
+    }
+
     std::string operator()(const Luau::OnlyTablesCanHaveMethods& e) const
     {
         return "Cannot add method to non-table type '" + Luau::toString(e.tableType) + "'";
@@ -246,7 +254,6 @@ struct ErrorConverter
     std::string operator()(const Luau::CountMismatch& e) const
     {
         const std::string expectedS = e.expected == 1 ? "" : "s";
-        const std::string actualS = e.actual == 1 ? "" : "s";
         const std::string actualVerb = e.actual == 1 ? "is" : "are";
 
         switch (e.context)
@@ -372,7 +379,7 @@ struct ErrorConverter
 
         TypeId t = follow(e.table);
         if (get<ExternType>(t))
-            s += "class";
+            s += "external type";
         else
             s += "table";
 
@@ -420,17 +427,7 @@ struct ErrorConverter
         auto it = mtt->props.find("__call");
         if (it != mtt->props.end())
         {
-            if (FFlag::LuauSolverAgnosticStringification)
-            {
-                return it->second.readTy;
-            }
-            else
-            {
-                if (FFlag::LuauSolverV2)
-                    return it->second.readTy;
-                else
-                    return it->second.type_DEPRECATED();
-            }
+            return it->second.readTy;
         }
         else
             return std::nullopt;
@@ -478,26 +475,61 @@ struct ErrorConverter
 
     std::string operator()(const Luau::ModuleHasCyclicDependency& e) const
     {
-        if (e.cycle.empty())
-            return "Cyclic module dependency detected";
-
-        std::string s = "Cyclic module dependency: ";
-
-        bool first = true;
-        for (const ModuleName& name : e.cycle)
+        if (FFlag::LuauCyclicRequireTypeInference)
         {
-            if (first)
-                first = false;
-            else
-                s += " -> ";
+            if (e.cycle.empty())
+                return "Cyclic dependencies are only supported if all modules in the cycle use 'export' syntax";
 
-            if (fileResolver != nullptr)
-                s += fileResolver->getHumanReadableModuleName(name);
-            else
-                s += name;
+            std::string s =
+                "Cyclic dependencies are only supported if all modules in the cycle use 'export' syntax. The following modules do not use 'export': ";
+
+            bool first = true;
+            for (const ModuleName& name : e.cycle)
+            {
+                if (first)
+                    first = false;
+                else
+                    s += ", ";
+
+                if (fileResolver != nullptr)
+                    s += fileResolver->getHumanReadableModuleName(name);
+                else
+                    s += name;
+            }
+
+            return s;
         }
+        else
+        {
+            if (e.cycle.empty())
+                return "Cyclic module dependency detected";
 
-        return s;
+            std::string s = "Cyclic module dependency: ";
+
+            bool first = true;
+            for (const ModuleName& name : e.cycle)
+            {
+                if (first)
+                    first = false;
+                else
+                    s += " -> ";
+
+                if (fileResolver != nullptr)
+                    s += fileResolver->getHumanReadableModuleName(name);
+                else
+                    s += name;
+            }
+
+            return s;
+        }
+    }
+
+    std::string operator()(const Luau::CyclicModuleTopLevelAccess& e) const
+    {
+        std::string moduleName = fileResolver ? fileResolver->getHumanReadableModuleName(e.cyclicModuleName) : e.cyclicModuleName;
+        std::string access = e.propName.empty() ? e.localName : (e.localName + "." + e.propName);
+        return "Top-level access '" + access + "' from cyclically required module '" + moduleName +
+               "' may fail at runtime depending on module initialization order; try moving this access into a function body";
     }
 
     std::string operator()(const Luau::FunctionExitsWithoutReturning& e) const
@@ -618,7 +650,7 @@ struct ErrorConverter
 
     std::string operator()(const TypePackMismatch& e) const
     {
-        std::string ss = "Type pack '" + toString(e.givenTp) + "' could not be converted into '" + toString(e.wantedTp) + "'";
+        std::string ss = "Expected this to be '" + toString(e.wantedTp) + "', but got '" + toString(e.givenTp) + "'";
 
         if (!e.reason.empty())
             ss += "; " + e.reason;
@@ -673,8 +705,7 @@ struct ErrorConverter
         }
 
         // binary operators
-        const auto binaryOps = FFlag::LuauEagerGeneralization4 ? kBinaryOps : DEPRECATED_kBinaryOps;
-        if (auto binaryString = binaryOps.find(tfit->function->name); binaryString != binaryOps.end())
+        if (auto binaryString = kBinaryOps.find(tfit->function->name); binaryString != kBinaryOps.end())
         {
             std::string result = "Operator '" + std::string(binaryString->second) + "' could not be applied to operands of types ";
 
@@ -721,14 +752,14 @@ struct ErrorConverter
             if (tfit->typeArguments.size() != 2)
                 return "Type function instance " + Luau::toString(e.ty) + " is ill-formed, and thus invalid";
 
-            if (auto errType = get<ErrorType>(tfit->typeArguments[1])) // Second argument to (index | rawget)<_,_> is not a type
+            if (get<ErrorType>(tfit->typeArguments[1])) // Second argument to (index | rawget)<_,_> is not a type
                 return "Second argument to " + tfit->function->name + "<" + Luau::toString(tfit->typeArguments[0]) + ", _> is not a valid index type";
             else // Property `indexer` does not exist on type `indexee`
                 return "Property '" + Luau::toString(tfit->typeArguments[1]) + "' does not exist on type '" + Luau::toString(tfit->typeArguments[0]) +
                        "'";
         }
 
-        if ((FFlag::LuauEagerGeneralization4 ? kUnreachableTypeFunctions : DEPRECATED_kUnreachableTypeFunctions).count(tfit->function->name))
+        if (kUnreachableTypeFunctions.count(tfit->function->name))
         {
             return "Type function instance " + Luau::toString(e.ty) + " is uninhabited\n" +
                    "This is likely to be a bug, please report it at https://github.com/luau-lang/luau/issues";
@@ -780,37 +811,27 @@ struct ErrorConverter
 
     std::string operator()(const CheckedFunctionCallError& e) const
     {
-        // TODO: What happens if checkedFunctionName cannot be found??
-        if (FFlag::LuauNewNonStrictReportsOneIndexedErrors)
-            return "Function '" + e.checkedFunctionName + "' expects '" + toString(e.expected) + "' at argument #" +
-                   std::to_string(e.argumentIndex + 1) + ", but got '" + Luau::toString(e.passed) + "'";
-        else
-            return "Function '" + e.checkedFunctionName + "' expects '" + toString(e.expected) + "' at argument #" + std::to_string(e.argumentIndex) +
-                   ", but got '" + Luau::toString(e.passed) + "'";
+        return "the function '" + e.checkedFunctionName + "' expects to get a " + toString(e.expected) + " as its " +
+               toHumanReadableIndex(e.argumentIndex) + " argument, but is being given a " + toString(e.passed) + "";
     }
 
     std::string operator()(const NonStrictFunctionDefinitionError& e) const
     {
-        if (e.functionName.empty())
-        {
-            return "Argument " + e.argument + " with type '" + toString(e.argumentType) + "' is used in a way that will run time error";
-        }
-        else
-        {
-            return "Argument " + e.argument + " with type '" + toString(e.argumentType) + "' in function '" + e.functionName +
-                   "' is used in a way that will run time error";
-        }
+        std::string prefix = e.functionName.empty() ? "" : "in the function '" + e.functionName + "', '";
+        return prefix + "the argument '" + e.argument + "' is used in a way that will error at runtime";
     }
 
     std::string operator()(const PropertyAccessViolation& e) const
     {
         const std::string stringKey = isIdentifier(e.key) ? e.key : "\"" + e.key + "\"";
+        const std::string kind = getTableType(e.table) ? "table" : "type";
+
         switch (e.context)
         {
         case PropertyAccessViolation::CannotRead:
-            return "Property " + stringKey + " of table '" + toString(e.table) + "' is write-only";
+            return "Property " + stringKey + " of " + kind + " '" + toString(e.table) + "' is write-only";
         case PropertyAccessViolation::CannotWrite:
-            return "Property " + stringKey + " of table '" + toString(e.table) + "' is read-only";
+            return "Property " + stringKey + " of " + kind + " '" + toString(e.table) + "' is read-only";
         }
 
         LUAU_UNREACHABLE();
@@ -819,8 +840,9 @@ struct ErrorConverter
 
     std::string operator()(const CheckedFunctionIncorrectArgs& e) const
     {
-        return "Checked Function " + e.functionName + " expects " + std::to_string(e.expected) + " arguments, but received " +
-               std::to_string(e.actual);
+
+        return "the function '" + e.functionName + "' will error at runtime if it is not called with " + std::to_string(e.expected) +
+               " arguments, but we are calling it here with " + std::to_string(e.actual) + " arguments";
     }
 
     std::string operator()(const UnexpectedTypeInSubtyping& e) const
@@ -836,6 +858,11 @@ struct ErrorConverter
     std::string operator()(const UserDefinedTypeFunctionError& e) const
     {
         return e.message;
+    }
+
+    std::string operator()(const BuiltInTypeFunctionError& e) const
+    {
+        return toString(e.error);
     }
 
     std::string operator()(const ReservedIdentifier& e) const
@@ -857,6 +884,17 @@ struct ErrorConverter
                     result += "    " + toString(ty) + "\n";
                 result += "There are no values that could safely satisfy all of these types at once.";
             }
+            break;
+        case Luau::CannotAssignToNever::Reason::IndexerNarrowed:
+            LUAU_ASSERT(FFlag::LuauAssignIndexHandlesUnions);
+            if (!e.cause.empty())
+            {
+                result += "\n caused by the indexer being given the following incompatible types:\n";
+                for (TypeId ty : e.cause)
+                    result += "    " + toString(ty) + "\n";
+                result += "There are no values that could safely satisfy all of these types at once.";
+            }
+            break;
         }
 
         return result;
@@ -902,24 +940,188 @@ struct ErrorConverter
         for (size_t i = 0; i < e.lowerBounds.size(); ++i)
         {
             if (i > 0)
-                lowerBounds += ", ";
+                lowerBounds += " | ";
             lowerBounds += Luau::toString(e.lowerBounds[i]);
         }
         std::string upperBounds;
         for (size_t i = 0; i < e.upperBounds.size(); ++i)
         {
             if (i > 0)
-                upperBounds += ", ";
+                upperBounds += " & ";
             upperBounds += Luau::toString(e.upperBounds[i]);
         }
 
-        return "The generic type parameter " + std::string{e.genericName} + "was found to have invalid bounds. Its lower bounds were [" +
-               lowerBounds + "], and its upper bounds were [" + upperBounds + "].";
+        return "No valid instantiation could be inferred for generic type parameter " + std::string{e.genericName} +
+               ". It was expected to be at least:\n\t" + lowerBounds + "\nand at most:\n\t" + upperBounds +
+               "\nbut these types are not compatible with one another.";
+    }
+
+    std::string operator()(const InstantiateGenericsOnNonFunction& e) const
+    {
+        switch (e.interestingEdgeCase)
+        {
+        case InstantiateGenericsOnNonFunction::InterestingEdgeCase::None:
+            return "Cannot instantiate type parameters on something without type parameters.";
+        case InstantiateGenericsOnNonFunction::InterestingEdgeCase::MetatableCall:
+            // `__call` is complicated because `f<<T>>()` is interpreted as `f<<T>>` as its own expression that is then called.
+            // This is so that you can write code like `local f2 = f<<number>>`, and then call `f2()`.
+            // With metatables, it's not so obvious what this would result in.
+            return "Luau does not currently support explicitly instantiating a table with a `__call` metamethod. \
+                You may be able to work around this by creating a function that calls the table, and using that instead.";
+        case InstantiateGenericsOnNonFunction::InterestingEdgeCase::Intersection:
+            return "Luau does not currently support explicitly instantiating an overloaded function type.";
+        default:
+            LUAU_ASSERT(false);
+            return ""; // MSVC exhaustive
+        }
+    }
+
+    std::string operator()(const TypeInstantiationCountMismatch& e) const
+    {
+        LUAU_ASSERT(e.providedTypes > e.maximumTypes || e.providedTypePacks > e.maximumTypePacks);
+
+        std::string result = "Too many type parameters passed to ";
+
+        if (e.functionName)
+        {
+            result += "'";
+            result += *e.functionName;
+            result += "', which is typed as ";
+        }
+        else
+        {
+            result += "function typed as ";
+        }
+
+        result += toString(e.functionType);
+        result += ". Expected ";
+
+        if (e.providedTypes > e.maximumTypes)
+        {
+            result += "at most ";
+            result += std::to_string(e.maximumTypes);
+            result += " type parameter";
+            if (e.maximumTypes != 1)
+            {
+                result += "s";
+            }
+            result += ", but ";
+            result += std::to_string(e.providedTypes);
+            result += " provided";
+
+            if (e.providedTypePacks > e.maximumTypePacks)
+            {
+                result += ". Also expected ";
+            }
+        }
+
+        if (e.providedTypePacks > e.maximumTypePacks)
+        {
+            result += "at most ";
+            result += std::to_string(e.maximumTypePacks);
+            result += " type pack";
+            if (e.maximumTypePacks != 1)
+            {
+                result += "s";
+            }
+            result += ", but ";
+            result += std::to_string(e.providedTypePacks);
+            result += " provided";
+        }
+
+        result += ".";
+
+        return result;
     }
 
     std::string operator()(const UnappliedTypeFunction&) const
     {
         return "Type functions always require `<>` when referenced.";
+    }
+
+    std::string operator()(const AmbiguousFunctionCall& afc) const
+    {
+        return "Calling function " + toString(afc.function) + " with argument pack " + toString(afc.arguments) + " is ambiguous.";
+    }
+
+    std::string operator()(const UninitializedFieldAccess& afc) const
+    {
+        LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+
+        if (afc.fieldName)
+            return "Access to field '" + *afc.fieldName + "' of self before it has been initialized";
+        else
+            return "Access to 'self' before all of its fields have been initialized";
+    }
+
+    std::string operator()(const ConstructorsShouldNotReturnAnything&) const
+    {
+        return "Class constructors should not return anything.";
+    }
+
+    std::string operator()(const InvalidClassExtension& e) const
+    {
+        switch (e.context)
+        {
+        case InvalidClassExtension::ClassIsNotOpen:
+            return "Non-open class " + toString(e.baseClass) + " cannot be extended";
+        case InvalidClassExtension::BaseIsClassInstance:
+            return "Object of type " + toString(e.baseClass) + " cannot be extended because it is an object, not a class";
+        case InvalidClassExtension::NotAClass:
+            return "Cannot extend non-class of type " + toString(e.baseClass);
+        default:
+            LUAU_ASSERT(0);
+            return "Cannot extend non-class of type " + toString(e.baseClass);
+        }
+    }
+
+    std::string operator()(const IncompatibleClassMethodOverride& e) const
+    {
+        if (e.method == "__eq" || e.method == "__lt" || e.method == "__le")
+        {
+            return "Illegal override of comparison metamethod '" + e.method + "' on class '" + e.className + "' inherited from superclass '" +
+                   e.superName + "'";
+        }
+        else
+        {
+            return "Method '" + e.method + "' on class '" + e.className + "' is not a compatible override of the method inherited from superclass '" +
+                   e.superName + "'";
+        }
+    }
+
+    std::string operator()(const IllegalClassPropertyOverride& e) const
+    {
+        return "Illegal override of property '" + e.property + "' on class '" + e.className + "' inherited from superclass '" + e.superName + "'";
+    }
+
+    std::string operator()(const MissingConstructor& e) const
+    {
+        return e.neededForPrivateProps ? e.className + " needs to define a constructor because it has private fields"
+                                       : "'" + e.className + "' inherits a constructor from '" + e.superName + "', so it needs to define one too";
+    }
+
+    std::string operator()(const NotIterable& e) const
+    {
+        return "`" + toString(e.ty) + "` is not iterable";
+    }
+
+    std::string operator()(const IllegalPrivateAccess& e) const
+    {
+        switch (e.reasoning)
+        {
+        case IllegalPrivateAccess::Reasoning::UnknownProp:
+            return "Attempt to access unknown private property '" + e.propName + "'";
+        case IllegalPrivateAccess::Reasoning::NonMethodContext:
+            return "Attempt to access private property of class '" + e.className + "' outside a method of that class";
+        case IllegalPrivateAccess::Reasoning::NotAClass:
+            return "Attempt to access private property of a value which is not exactly a class or an instance of a class";
+        case IllegalPrivateAccess::Reasoning::UnknownPropOnClass:
+            return "Attempt to access unknown private property of class '" + e.className + "'. Is '" + e.propName + "' a method?";
+        case IllegalPrivateAccess::Reasoning::UnknownPropOnInstance:
+            return "Attempt to access unknown private property '" + e.propName + "' on an instance of class '" + e.className + "'";
+        default:
+            LUAU_UNREACHABLE();
+        }
     }
 };
 
@@ -1026,6 +1228,11 @@ bool NotATable::operator==(const NotATable& rhs) const
 bool CannotExtendTable::operator==(const CannotExtendTable& rhs) const
 {
     return *tableType == *rhs.tableType && prop == rhs.prop && context == rhs.context;
+}
+
+bool CannotCompareUnrelatedTypes::operator==(const CannotCompareUnrelatedTypes& rhs) const
+{
+    return *left == *rhs.left && right == rhs.right && op == rhs.op;
 }
 
 bool OnlyTablesCanHaveMethods::operator==(const OnlyTablesCanHaveMethods& rhs) const
@@ -1148,6 +1355,37 @@ bool FunctionExitsWithoutReturning::operator==(const FunctionExitsWithoutReturni
     return expectedReturnType == rhs.expectedReturnType;
 }
 
+bool InvalidClassExtension::operator==(const InvalidClassExtension& rhs) const
+{
+    return context == rhs.context && baseClass == rhs.baseClass;
+}
+
+bool IncompatibleClassMethodOverride::operator==(const IncompatibleClassMethodOverride& rhs) const
+{
+    return method == rhs.method && className == rhs.className && superName == rhs.superName;
+}
+
+bool IllegalClassPropertyOverride::operator==(const IllegalClassPropertyOverride& rhs) const
+{
+    return property == rhs.property && className == rhs.className && superName == rhs.superName;
+}
+
+bool MissingConstructor::operator==(const MissingConstructor& rhs) const
+{
+    return className == rhs.className && superName == rhs.superName && neededForPrivateProps == rhs.neededForPrivateProps;
+}
+
+bool NotIterable::operator==(const NotIterable& rhs) const
+{
+    return ty == rhs.ty;
+}
+
+bool IllegalPrivateAccess::operator==(const IllegalPrivateAccess& rhs) const
+{
+    return className == rhs.className && propName == rhs.propName && reasoning == rhs.reasoning;
+}
+
+
 int TypeError::code() const
 {
     return minCode() + int(data.index());
@@ -1171,6 +1409,11 @@ bool TypeError::operator==(const TypeError& rhs) const
 bool ModuleHasCyclicDependency::operator==(const ModuleHasCyclicDependency& rhs) const
 {
     return cycle.size() == rhs.cycle.size() && std::equal(cycle.begin(), cycle.end(), rhs.cycle.begin());
+}
+
+bool CyclicModuleTopLevelAccess::operator==(const CyclicModuleTopLevelAccess& rhs) const
+{
+    return cyclicModuleName == rhs.cyclicModuleName && localName == rhs.localName && propName == rhs.propName;
 }
 
 bool IllegalRequire::operator==(const IllegalRequire& rhs) const
@@ -1290,6 +1533,11 @@ bool UserDefinedTypeFunctionError::operator==(const UserDefinedTypeFunctionError
     return message == rhs.message;
 }
 
+bool BuiltInTypeFunctionError::operator==(const BuiltInTypeFunctionError& rhs) const
+{
+    return error == rhs.error;
+}
+
 bool ReservedIdentifier::operator==(const ReservedIdentifier& rhs) const
 {
     return name == rhs.name;
@@ -1324,8 +1572,19 @@ bool MultipleNonviableOverloads::operator==(const MultipleNonviableOverloads& rh
     return attemptedArgCount == rhs.attemptedArgCount;
 }
 
-GenericBoundsMismatch::GenericBoundsMismatch(const std::string_view genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet)
-    : genericName(genericName)
+bool InstantiateGenericsOnNonFunction::operator==(const InstantiateGenericsOnNonFunction& rhs) const
+{
+    return interestingEdgeCase == rhs.interestingEdgeCase;
+}
+
+bool TypeInstantiationCountMismatch::operator==(const TypeInstantiationCountMismatch& rhs) const
+{
+    return functionName == rhs.functionName && functionType == rhs.functionType && providedTypes == rhs.providedTypes &&
+           maximumTypes == rhs.maximumTypes && providedTypePacks == rhs.providedTypePacks && maximumTypePacks == rhs.maximumTypePacks;
+}
+
+GenericBoundsMismatch::GenericBoundsMismatch(std::string genericName, TypeIds lowerBoundSet, TypeIds upperBoundSet)
+    : genericName(std::move(genericName))
     , lowerBounds(lowerBoundSet.take())
     , upperBounds(upperBoundSet.take())
 {
@@ -1339,6 +1598,17 @@ bool GenericBoundsMismatch::operator==(const GenericBoundsMismatch& rhs) const
 bool UnappliedTypeFunction::operator==(const UnappliedTypeFunction& rhs) const
 {
     return true;
+}
+
+bool AmbiguousFunctionCall::operator==(const AmbiguousFunctionCall& rhs) const
+{
+    return function == rhs.function && arguments == rhs.arguments;
+}
+
+bool UninitializedFieldAccess::operator==(const UninitializedFieldAccess& rhs) const
+{
+    LUAU_ASSERT(FFlag::DebugLuauUserDefinedClasses);
+    return fieldName == rhs.fieldName;
 }
 
 std::string toString(const TypeError& error)
@@ -1395,6 +1665,11 @@ void copyError(T& e, TypeArena& destArena, CloneState& cloneState)
     else if constexpr (std::is_same_v<T, CannotExtendTable>)
     {
         e.tableType = clone(e.tableType);
+    }
+    else if constexpr (std::is_same_v<T, CannotCompareUnrelatedTypes>)
+    {
+        e.left = clone(e.left);
+        e.right = clone(e.right);
     }
     else if constexpr (std::is_same_v<T, OnlyTablesCanHaveMethods>)
     {
@@ -1455,6 +1730,9 @@ void copyError(T& e, TypeArena& destArena, CloneState& cloneState)
     {
     }
     else if constexpr (std::is_same_v<T, ModuleHasCyclicDependency>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, CyclicModuleTopLevelAccess>)
     {
     }
     else if constexpr (std::is_same_v<T, IllegalRequire>)
@@ -1539,6 +1817,9 @@ void copyError(T& e, TypeArena& destArena, CloneState& cloneState)
     else if constexpr (std::is_same_v<T, UserDefinedTypeFunctionError>)
     {
     }
+    else if constexpr (std::is_same_v<T, BuiltInTypeFunctionError>)
+    {
+    }
     else if constexpr (std::is_same_v<T, CannotAssignToNever>)
     {
         e.rhsType = clone(e.rhsType);
@@ -1574,7 +1855,45 @@ void copyError(T& e, TypeArena& destArena, CloneState& cloneState)
         for (auto& upperBound : e.upperBounds)
             upperBound = clone(upperBound);
     }
+    else if constexpr (std::is_same_v<T, InstantiateGenericsOnNonFunction>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, TypeInstantiationCountMismatch>)
+    {
+        e.functionType = clone(e.functionType);
+    }
     else if constexpr (std::is_same_v<T, UnappliedTypeFunction>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, AmbiguousFunctionCall>)
+    {
+        e.function = clone(e.function);
+        e.arguments = clone(e.arguments);
+    }
+    else if constexpr (std::is_same_v<T, UninitializedFieldAccess>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, ConstructorsShouldNotReturnAnything>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, InvalidClassExtension>)
+    {
+        e.baseClass = clone(e.baseClass);
+    }
+    else if constexpr (std::is_same_v<T, IncompatibleClassMethodOverride>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, IllegalClassPropertyOverride>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, MissingConstructor>)
+    {
+    }
+    else if constexpr (std::is_same_v<T, NotIterable>)
+    {
+        e.ty = clone(e.ty);
+    }
+    else if constexpr (std::is_same_v<T, IllegalPrivateAccess>)
     {
     }
     else
