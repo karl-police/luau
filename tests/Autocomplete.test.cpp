@@ -26,6 +26,7 @@ LUAU_FASTFLAG(LuauExperimentalIfLocalAnalysis)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
 LUAU_FASTFLAG(LuauExperimentalWhileLocalAnalysis)
 LUAU_FASTFLAG(LuauRefactorAutocompleteAncestry)
+LUAU_FASTFLAG(LuauFixRequireImportTypesFromAnnotation)
 
 using namespace Luau;
 
@@ -1495,6 +1496,70 @@ local a: aaa.
     CHECK(ac.entryMap.count("B"));
     CHECK_EQ(ac.context, AutocompleteContext::Type);
 }
+
+TEST_CASE_FIXTURE(ACFixture, "module_type_members2")
+{
+    ScopedFastFlag _{FFlag::LuauFixRequireImportTypesFromAnnotation, true};
+
+    if (!FFlag::DebugLuauForceOldSolver) {
+        return;
+    }
+
+    fileResolver.source["Module/A"] = R"(
+export type A = { x: number, y: number }
+export type B = { z: number, w: number }
+
+local Module = {}
+Module.Field = "test"
+return Module
+    )";
+
+    LUAU_REQUIRE_NO_ERRORS(getFrontend().check("Module/A"));
+
+    fileResolver.source["Module/B"] = R"(
+local aaa: typeof(require(script.Parent.A))
+local a: aaa.
+    )";
+
+    getFrontend().check("Module/B");
+
+    auto ac = autocomplete("Module/B", Position{2, 13});
+
+    CHECK(ac.entryMap.count("aaa"));
+    CHECK(ac.entryMap.count("A"));
+    CHECK(ac.entryMap.count("B"));
+    CHECK_EQ(ac.context, AutocompleteContext::Type);
+}
+/*TEST_CASE_FIXTURE(ACFixture, "module_type_members2_old")
+{
+    ScopedFastFlag sffs[] = {{FFlag::LuauFixRequireImportTypesFromAnnotation, true},
+        {FFlag::DebugLuauForceOldSolver, true}};
+
+    fileResolver.source["Module/A"] = R"(
+export type A = { x: number, y: number }
+export type B = { z: number, w: number }
+
+local Module = {}
+Module.Field = "test"
+return Module
+    )";
+
+    LUAU_REQUIRE_NO_ERRORS(getFrontend().check("Module/A"));
+
+    fileResolver.source["Module/B"] = R"(
+local aaa: typeof(require(script.Parent.A))
+local a: aaa.
+    )";
+
+    getFrontend().check("Module/B");
+
+    auto ac = autocomplete("Module/B", Position{2, 13});
+
+    CHECK(ac.entryMap.count("aaa"));
+    CHECK(ac.entryMap.count("A"));
+    CHECK(ac.entryMap.count("B"));
+    CHECK_EQ(ac.context, AutocompleteContext::Type);
+}*/
 
 TEST_CASE_FIXTURE(ACFixture, "argument_types")
 {

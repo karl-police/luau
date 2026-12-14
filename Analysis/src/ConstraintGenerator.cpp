@@ -53,6 +53,7 @@ LUAU_FASTFLAGVARIABLE(LuauFillInUninitializedGlobals)
 LUAU_FLAGVERSION(LuauFillInUninitializedGlobals, 2)
 LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
 LUAU_FLAGVERSION(LuauExperimentalWhileLocalAnalysis, 2)
+LUAU_FASTFLAGVARIABLE(LuauFixRequireImportTypesFromAnnotation)
 
 namespace Luau
 {
@@ -1688,41 +1689,156 @@ ControlFlow ConstraintGenerator::visit(const ScopePtr& scope, AstStatLocal* stat
         }
     }
 
-    if (statLocal->values.size > 0)
+    if (FFlag::LuauFixRequireImportTypesFromAnnotation)
     {
-        // To correctly handle 'require', we need to import the exported type bindings into the variable 'namespace'.
-        for (size_t i = 0; i < statLocal->values.size && i < statLocal->vars.size; ++i)
+        if (statLocal->vars.size > 0)
         {
-            const AstExprCall* call = statLocal->values.data[i]->as<AstExprCall>();
-            if (!call)
-                continue;
-
-            auto maybeRequire = matchRequire(*call);
-            if (!maybeRequire)
-                continue;
-
-            AstExpr* require = *maybeRequire;
-
-            auto moduleInfo = moduleResolver->resolveModuleInfo(module->name, *require);
-            if (!moduleInfo)
-                continue;
-
-            ModulePtr module = moduleResolver->getModule(moduleInfo->name);
-            if (!module)
-                continue;
-
-            const Name name{statLocal->vars.data[i]->name.value};
-            scope->importedTypeBindings[name] = module->exportedTypeBindings;
-            scope->importedModules[name] = moduleInfo->name;
-
-            // Imported typeArguments of requires that transitively refer to current module have to be replaced with 'any'
-            for (const auto& [location, path] : requireCycles)
+            // It will return a bool with success
+            auto findModuleInfo = [&](AstExpr *exprToSearchIn) -> std::optional<ModuleInfo>
             {
-                if (path.empty() || path.front() != moduleInfo->name)
+                const AstExprCall* call = exprToSearchIn->as<AstExprCall>();
+                if (!call)
+                    return std::nullopt;
+
+                auto maybeRequire = matchRequire(*call);
+                if (!maybeRequire)
+                    return std::nullopt;
+
+                AstExpr* require = *maybeRequire;
+
+                auto moduleInfo = moduleResolver->resolveModuleInfo(module->name, *require);
+                if (!moduleInfo)
+                    return std::nullopt;
+
+                return moduleInfo;
+            };
+
+            auto processTypeImports = [&](AstLocal *exprToSearchIn, std::optional<ModuleInfo>& moduleInfo)
+            {
+                const Name name{exprToSearchIn->name.value};
+                scope->importedTypeBindings[name] = module->exportedTypeBindings;
+                scope->importedModules[name] = moduleInfo->name;
+
+                // Imported typeArguments of requires that transitively refer to current module have to be replaced with 'any'
+                for (const auto& [location, path] : requireCycles)
+                {
+                    if (path.empty() || path.front() != moduleInfo->name)
+                        continue;
+
+                    for (auto& [name, tf] : scope->importedTypeBindings[name])
+                        tf = TypeFun{{}, {}, builtinTypes->anyType};
+                }
+
+                return;
+            };
+
+            auto requirePathFromExpr = [](AstExpr* expr) -> std::optional<AstExpr*>
+            {
+                if (!expr)
+                    return std::nullopt;
+
+                if (const AstExprCall* call = expr->as<AstExprCall>())
+                    return matchRequire(*call);
+
+                return std::nullopt;
+            };
+
+            // local x: typeof(require())
+            auto requirePathFromAnnotation = [&](const AstLocal* var) -> std::optional<AstExpr*>
+            {
+                if (!var->annotation)
+                    return std::nullopt;
+
+                if (const AstTypeTypeof* typeOf = var->annotation->as<AstTypeTypeof>())
+                    return requirePathFromExpr(typeOf->expr);
+
+                return std::nullopt;
+            };
+
+
+            // To correctly handle 'require', we need to import the exported type bindings into the variable 'namespace'.
+
+            auto importTypes = [&](const AstLocal* var, AstExpr* requirePath)
+            {
+                auto moduleInfo = moduleResolver->resolveModuleInfo(module->name, *requirePath);
+                if (!moduleInfo)
+                    return;
+
+                ModulePtr requiredModule = moduleResolver->getModule(moduleInfo->name);
+                if (!requiredModule)
+                    return;
+
+                const Name name{var->name.value};
+                scope->importedModules[name] = moduleInfo->name;
+
+                auto& bindings = scope->importedTypeBindings[name];
+                bindings = requiredModule->exportedTypeBindings;
+
+                // Imported typeArguments of requires that transitively refer to current module have to be replaced with 'any'
+                for (const auto& [location, path] : requireCycles)
+                {
+                    if (path.empty() || path.front() != moduleInfo->name)
+                        continue;
+
+                    for (auto& [typeName, typeFun] : bindings)
+                        typeFun = TypeFun{{}, {}, builtinTypes->anyType};
+
+                    break;
+                }
+            };
+            
+            for (size_t i = 0; i < statLocal->vars.size; ++i)
+            {
+                const AstLocal* var = statLocal->vars.data[i];
+                AstExpr* value = i < statLocal->values.size ? statLocal->values.data[i] : nullptr;
+
+                std::optional<AstExpr*> requirePath = requirePathFromAnnotation(var);
+                if (!requirePath)
+                    requirePath = requirePathFromExpr(value);
+
+                if (requirePath)
+                    importTypes(var, *requirePath);
+            }
+        }
+    }
+    else
+    {
+        if (statLocal->values.size > 0)
+        {
+            // To correctly handle 'require', we need to import the exported type bindings into the variable 'namespace'.
+            for (size_t i = 0; i < statLocal->values.size && i < statLocal->vars.size; ++i)
+            {
+                const AstExprCall* call = statLocal->values.data[i]->as<AstExprCall>();
+                if (!call)
                     continue;
 
-                for (auto& [name, tf] : scope->importedTypeBindings[name])
-                    tf = TypeFun{{}, {}, builtinTypes->anyType};
+                auto maybeRequire = matchRequire(*call);
+                if (!maybeRequire)
+                    continue;
+
+                AstExpr* require = *maybeRequire;
+
+                auto moduleInfo = moduleResolver->resolveModuleInfo(module->name, *require);
+                if (!moduleInfo)
+                    continue;
+
+                ModulePtr module = moduleResolver->getModule(moduleInfo->name);
+                if (!module)
+                    continue;
+
+                const Name name{statLocal->vars.data[i]->name.value};
+                scope->importedTypeBindings[name] = module->exportedTypeBindings;
+                scope->importedModules[name] = moduleInfo->name;
+
+                // Imported typeArguments of requires that transitively refer to current module have to be replaced with 'any'
+                for (const auto& [location, path] : requireCycles)
+                {
+                    if (path.empty() || path.front() != moduleInfo->name)
+                        continue;
+
+                    for (auto& [name, tf] : scope->importedTypeBindings[name])
+                        tf = TypeFun{{}, {}, builtinTypes->anyType};
+                }
             }
         }
     }
